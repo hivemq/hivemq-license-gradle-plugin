@@ -89,6 +89,11 @@ class LicenseResolverChooseLicenseTest {
     }
 
     @Test
+    fun `chooses EPL over MPL when both present`() {
+        assertThat(choose(idLicense("MPL-2.0"), idLicense("EPL-1.0"))).containsExactly(KnownLicense.EPL_1_0)
+    }
+
+    @Test
     fun `fails for empty list`() {
         assertThatThrownBy { resolve() }
             .isInstanceOf(IllegalStateException::class.java)
@@ -113,5 +118,6 @@ class LicenseResolverChooseLicenseTest {
         assertThat(choose(nameLicense("Bouncy Castle Licence"), idLicense("MIT"))).containsExactly(KnownLicense.MIT)
         assertThat(choose(idLicense("W3C-19980720"), idLicense("CC0-1.0"))).containsExactly(KnownLicense.CC0_1_0)
         assertThat(choose(idLicense("UPL-1.0"), idLicense("CDDL-1.1"))).containsExactly(KnownLicense.CDDL_1_1)
+        assertThat(choose(idLicense("MPL-2.0"), idLicense("UPL-1.0"))).containsExactly(KnownLicense.UPL_1_0)
     }
 }
