@@ -60,21 +60,31 @@ internal object BomFilter {
     fun nonEmptyRefOf(node: JsonNode): String? =
         node.get("bom-ref")?.takeIf { it.isTextual && it.asText().isNotEmpty() }?.asText()
 
+    /** The `scope` of a component a part lists but leaves out of its deliverable, as a tool lists a test dependency. */
+    const val EXCLUDED_SCOPE = "excluded"
+
+    /** Whether [component] states the scope [EXCLUDED_SCOPE]. */
+    fun isExcluded(component: JsonNode): Boolean =
+        component.get("scope")?.let { it.isTextual && it.asText() == EXCLUDED_SCOPE } == true
+
     /**
      * Whether to keep a [composition] the plugin changed, or wrote its own compositions next to: false when it names
      * nothing and has no non-empty bom-ref, so the caller drops it; one only its bom-ref keeps is set to the aggregate
      * `not_specified`, the schema's default.
      */
     fun keepComposition(composition: ObjectNode): Boolean {
-        val namesSomething = compositionLists.any { field ->
-            // a value of another type is not the plugin's to judge, so it counts as naming something
-            composition.get(field)?.let { it !is ArrayNode || !it.isEmpty } == true
-        }
-        if (namesSomething) return true
+        if (compositionLists.any { names(composition, it) }) return true
         if (nonEmptyRefOf(composition) == null) return false
         composition.put("aggregate", "not_specified")
         return true
     }
+
+    /**
+     * Whether [composition] names something in a list other than its `dependencies`, that is in `assemblies` or
+     * `vulnerabilities`.
+     */
+    fun namesBesidesDependencies(composition: JsonNode): Boolean =
+        listsBesidesDependencies.any { names(composition, it) }
 
     /** Removes every entry of [list] equal to an earlier one, as the schema's `uniqueItems` wants. */
     fun dropDuplicates(list: ArrayNode) {
@@ -421,6 +431,11 @@ internal object BomFilter {
         }
     }
 
+    /** Whether [composition] names something in [field], one of [compositionLists]. */
+    private fun names(composition: JsonNode, field: String): Boolean =
+        // a value of another type is not the plugin's to judge, so it counts as naming something
+        composition.get(field)?.let { it !is ArrayNode || !it.isEmpty } == true
+
     /** Removes the entries of [composition]'s [field] naming one of [refs], the list when emptied; true if any went. */
     private fun removeRefs(composition: ObjectNode, field: String, refs: Set<String>): Boolean {
         val list = composition.get(field) as? ArrayNode ?: return false
@@ -477,4 +492,7 @@ internal object BomFilter {
 
     // the fields listing what a composition makes a statement about
     private val compositionLists = listOf("assemblies", "dependencies", "vulnerabilities")
+
+    // the lists that say nothing about the dependency graph
+    private val listsBesidesDependencies = compositionLists - "dependencies"
 }

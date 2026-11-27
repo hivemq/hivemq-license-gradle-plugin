@@ -226,8 +226,10 @@ class GenerateSbomIntegrationTest {
 
         // what the jar bundles outside dependency resolution is invisible to the plugin, so the build says so
         assertThat(mapper.readTree(sbom())["compositions"][0]["aggregate"].asText()).isEqualTo("incomplete")
-        // the build knows its own gap, so nothing warns about it
-        assertThat(result.output).doesNotContain("declares its dependency graph incomplete")
+        // the build knows its own gap, so nothing warns about it, but the output says why the SBOM is incomplete
+        assertThat(result.output)
+            .doesNotContain("declares its dependency graph incomplete")
+            .contains("The SBOM of project ':' is incomplete for the reasons the build declares: bundles a frontend")
     }
 
     @Test
@@ -503,7 +505,8 @@ class GenerateSbomIntegrationTest {
                 "The SBOM of project ':' declares its dependency graph incomplete: runtimeClasspath has file " +
                     "dependencies: vendored.jar"
             )
-            .doesNotContain("bundles a frontend")
+            .doesNotContain("vendored.jar; bundles a frontend")
+            .contains("The SBOM of project ':' is incomplete for the reasons the build declares: bundles a frontend")
     }
 
     @Test
@@ -863,11 +866,13 @@ class GenerateSbomIntegrationTest {
     // --- Timestamp defaults ---
 
     @Test
-    fun `a malformed SOURCE_DATE_EPOCH fails with a clear message`() {
+    fun `a SOURCE_DATE_EPOCH beyond the last instant Java represents fails with a clear message`() {
         setup(externalDependencies = false)
+        // a number, so a JDK that reads the variable in Properties.store accepts it, but one second past Instant.MAX
+        val beyond = "31556889864403200"
 
         val result = gradleRunner("generateSbom")
-            .withEnvironment(GitTestRepository.isolatedEnv(projectDir, mapOf("SOURCE_DATE_EPOCH" to "yesterday")))
+            .withEnvironment(GitTestRepository.isolatedEnv(projectDir, mapOf("SOURCE_DATE_EPOCH" to beyond)))
             .buildAndFail()
 
         assertThat(result.output).contains("SOURCE_DATE_EPOCH must be the number of seconds")

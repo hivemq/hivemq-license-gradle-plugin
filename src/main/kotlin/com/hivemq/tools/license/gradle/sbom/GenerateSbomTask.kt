@@ -86,7 +86,7 @@ abstract class GenerateSbomTask : LicenseResolvingTask() {
     /**
      * Gaps the build declares because the plugin cannot detect them, such as a frontend the jar bundles from a separate
      * build; `hivemqLicense.sbomIncompleteReasons` by default. Any of them makes the graph incomplete like
-     * [incompleteReasons] does, without the warning, and a blank one fails the task.
+     * [incompleteReasons] does, told with its text in place of the warning, and a blank one fails the task.
      */
     @get:Input
     abstract val declaredIncompleteReasons: ListProperty<String>
@@ -166,12 +166,19 @@ abstract class GenerateSbomTask : LicenseResolvingTask() {
             throw cannotWrite(bomFile, e)
         }
         sbomFile.writeBytes(normalized)
-        // only the detected gaps: the declared ones are known to the build already
+        // the detected gaps warn; the declared ones are the build's own, so they are told, with the reasons the SBOM
+        // cannot carry
         if (reasons.isNotEmpty()) {
             // the SBOM says so too, but nobody reads it during the build
             logger.warn(
                 "The SBOM of project '${projectPath()}' declares its dependency graph incomplete: " +
                     reasons.joinToString("; ")
+            )
+        }
+        if (declaredReasons.isNotEmpty()) {
+            logger.lifecycle(
+                "The SBOM of project '${projectPath()}' is incomplete for the reasons the build declares: " +
+                    declaredReasons.joinToString("; ")
             )
         }
     }
