@@ -76,7 +76,8 @@ interface HivemqLicenseExtension {
     /**
      * Gaps in the SBOM's dependency graph that the plugin cannot detect, such as a frontend that a separate build
      * produces and the jar bundles; any reason makes every `GenerateSbomTask` that keeps its default
-     * `declaredIncompleteReasons` declare the graph `incomplete`, a blank one fails it. Empty by default.
+     * `declaredIncompleteReasons` declare the graph `incomplete` and tell the reasons in place of a warning, a blank
+     * one fails it. Empty by default.
      */
     val sbomIncompleteReasons: ListProperty<String>
 }
