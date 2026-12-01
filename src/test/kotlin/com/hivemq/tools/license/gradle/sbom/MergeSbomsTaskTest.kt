@@ -52,6 +52,7 @@ class MergeSbomsTaskTest {
         hash: String = "aa",
         license: String = "Apache-2.0",
         identifiesSdk: Boolean = false,
+        licenseUrl: String? = null,
     ): String {
         val primary = "pkg:maven/org.example/$name@1.0?project_path=%3A"
         val lib = "pkg:maven/org.example/lib@1.0?type=jar"
@@ -66,6 +67,9 @@ class MergeSbomsTaskTest {
         val sdkTarget = withSdk(""", "$sdk"""")
         val sdkEntry = withSdk(""", { "ref": "$sdk", "dependsOn": [] }""")
         val sdkGap = withSdk(""", { "aggregate": "incomplete", "dependencies": [ "$sdk" ] }""")
+        // a decided LicenseRef- goes by name, with the URL of the decision
+        val licenseKey = if (license.startsWith("LicenseRef-")) "name" else "id"
+        val urlField = licenseUrl?.let { """, "url": "$it"""" }.orEmpty()
         return """
             {
               "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
@@ -79,7 +83,9 @@ class MergeSbomsTaskTest {
                 {
                   "type": "library", "bom-ref": "$lib", "group": "org.example", "name": "lib", "version": "1.0",
                   "hashes": [ { "alg": "SHA-256", "content": "$hash" } ],
-                  "licenses": [ { "license": { "id": "$license", "acknowledgement": "concluded" } } ]
+                  "licenses": [
+                    { "license": { "$licenseKey": "$license"$urlField, "acknowledgement": "concluded" } }
+                  ]
                 }$sdkComponent
               ],
               "dependencies": [
@@ -324,6 +330,27 @@ class MergeSbomsTaskTest {
                 "no SBOM for part 'gamma'"
         )
         assertThat(mapper.readTree(output())["compositions"][0]["aggregate"].asText()).isEqualTo("incomplete")
+    }
+
+    @Test
+    fun `warns when two parts conclude one license with different URLs, writing the product`() {
+        setup()
+        val license = "LicenseRef-example"
+        projectDir.resolve("parts/alpha.cdx.json")
+            .writeText(partSbom("alpha", license = license, licenseUrl = "https://a.example"))
+        projectDir.resolve("parts/beta.cdx.json")
+            .writeText(partSbom("beta", license = license, licenseUrl = "https://b.example"))
+
+        val result = gradleRunner().build()
+
+        assertThat(result.task(":mergeProduct")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
+        assertThat(output()).exists()
+        assertThat(result.output)
+            .contains(
+                "The product SBOM 'product' of task ':mergeProduct' concludes 'LicenseRef-example' for " +
+                    "'pkg:maven/org.example/lib@1.0?type=jar' with the URL https://a.example from '"
+            )
+            .contains("give it the same URL in the builds of both parts: the url of the license decision behind it")
     }
 
     @Test

@@ -101,6 +101,38 @@ class LicenseTest {
         assertThat(KnownLicense.PUBLIC_DOMAIN.url).isEmpty()
     }
 
+    // --- DecidedLicense ---
+
+    @Test
+    fun `DecidedLicense is known by its id, which is its full name too`() {
+        val license: ResolvedLicense = DecidedLicense("LicenseRef-example", "https://example.com/terms")
+        assertThat(license.id).isEqualTo("LicenseRef-example")
+        assertThat(license.fullName).isEqualTo("LicenseRef-example")
+        assertThat(license.url).isEqualTo("https://example.com/terms")
+    }
+
+    @Test
+    fun `DecidedLicense of a license reference without a URL has none`() {
+        assertThat(DecidedLicense("LicenseRef-example", null).url).isNull()
+    }
+
+    @Test
+    fun `DecidedLicense of an approved SPDX id without a URL has the URL of the approved license`() {
+        assertThat(DecidedLicense("MPL-2.0", null).url).isEqualTo(KnownLicense.MPL_2_0.url)
+    }
+
+    @Test
+    fun `DecidedLicense of an SPDX id outside the approved list without a URL has its SPDX page`() {
+        assertThat(DecidedLicense("GPL-3.0-only", null).url)
+            .isEqualTo("https://spdx.org/licenses/GPL-3.0-only.html")
+    }
+
+    @Test
+    fun `DecidedLicense of an SPDX id with a URL has that URL`() {
+        assertThat(DecidedLicense("GPL-3.0-only", "https://example.com/record").url)
+            .isEqualTo("https://example.com/record")
+    }
+
     // --- UnknownLicense ---
 
     @Test

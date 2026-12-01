@@ -32,7 +32,7 @@ class LicenseResolverChooseLicenseTest {
     lateinit var tempDir: File
 
     /** A BOM with one component, `com.example:lib:1.0.0`, offering each of [licenseEntries] as an alternative. */
-    private fun resolve(vararg licenseEntries: String): List<KnownLicense> {
+    private fun resolve(vararg licenseEntries: String): List<ResolvedLicense> {
         val bom = tempDir.resolve("bom.json")
         bom.writeText(
             """

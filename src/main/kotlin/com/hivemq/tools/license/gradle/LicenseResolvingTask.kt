@@ -65,20 +65,56 @@ abstract class LicenseResolvingTask : DefaultTask() {
     abstract val overriddenLicenses: MapProperty<String, String>
 
     /**
+     * The license each module is used under by the build's decision, by module id, `group:name` or a package name;
+     * `hivemqLicense.licenseDecisions` for the plugin's tasks. The task names the decided modules and the reasons in
+     * the build output, as neither the reports nor the SBOM carry a reason.
+     */
+    @get:Input
+    abstract val licenseDecisions: MapProperty<String, LicenseDecision>
+
+    /** Decides that [module] is used under [license] for [reason], see [decide] with a URL. */
+    fun decide(module: String, license: String, reason: String) = decide(module, license, reason, null)
+
+    /**
+     * Decides that [module], `group:name` or a package name, is used under [license] for [reason], with [url] as where
+     * its terms are; adds the decision to [licenseDecisions], replacing an earlier one for the same module.
+     */
+    fun decide(module: String, license: String, reason: String, url: String?) {
+        licenseDecisions.put(module, LicenseDecision(license, reason, url))
+    }
+
+    /**
      * `group:name` of the modules the host provides at runtime: left out of the report and the check unless public;
      * the SBOM keeps the first one on each path, identified only.
      */
     @get:Input
     abstract val providedModules: SetProperty<String>
 
-    protected fun resolveLicenses(): TreeMap<String, ResolvedDependency> = LicenseResolver.resolveLicenses(
-        dependencyLicenseFile = dependencyLicense.get().asFile.absoluteFile,
-        ignoredGroupPrefixes = ignoredGroupPrefixes.get(),
-        allowedArtifacts = allowedArtifacts.get(),
-        overriddenLicenses = overriddenLicenses.get(),
-        providedModules = providedModules.get(),
-        dependencyLicenseOrigin = ::dependencyLicenseOrigin,
-    )
+    /**
+     * The licenses of the dependencies, or a failure that lists every license problem; tells the decided modules, with
+     * the reasons, once they are resolved.
+     */
+    protected fun resolveLicenses(): TreeMap<String, ResolvedDependency> {
+        val decisions = licenseDecisions.get()
+        val entries = LicenseResolver.resolveLicenses(
+            dependencyLicenseFile = dependencyLicense.get().asFile.absoluteFile,
+            ignoredGroupPrefixes = ignoredGroupPrefixes.get(),
+            allowedArtifacts = allowedArtifacts.get(),
+            overriddenLicenses = overriddenLicenses.get(),
+            licenseDecisions = decisions,
+            providedModules = providedModules.get(),
+            dependencyLicenseOrigin = ::dependencyLicenseOrigin,
+        )
+        if (decisions.isNotEmpty()) {
+            logger.lifecycle(
+                "Task '$path' uses the license decisions the build declares: " +
+                    decisions.toSortedMap().entries.joinToString("; ") { (module, decision) ->
+                        "$module under ${entries.getValue(module).licenses.single().id} (${decision.reason})"
+                    }
+            )
+        }
+        return entries
+    }
 
     private fun dependencyLicenseOrigin(): String? {
         val taskPath = dependencyLicenseTaskPath.orNull ?: return null

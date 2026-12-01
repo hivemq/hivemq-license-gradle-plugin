@@ -499,6 +499,33 @@ class UpdateThirdPartyLicensesTaskTest {
         assertThat(html).contains("""<a href="mailto:legal@hivemq.com">legal@hivemq.com</a>""")
     }
 
+    @Test
+    fun `html output escapes the project name, the module and the version`() {
+        setup()
+        writeBom(
+            """
+            {
+              "components": [
+                {
+                  "group": "com.example", "name": "odd&lib", "version": "1.0<beta>",
+                  "licenses": [ { "license": { "id": "MIT" } } ]
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        overrideDependencyLicense()
+        projectDir.resolve("build.gradle.kts").appendText("\nhivemqLicense { projectName.set(\"Tom & Jerry\") }\n")
+
+        gradleRunner().build()
+
+        val html = projectDir.resolve("build/tmp/third-party-licenses/licenses.html").readText()
+        assertThat(html)
+            .contains("<p>Tom &amp; Jerry uses the following third party libraries</p>")
+            .contains("<td>com.example:odd&amp;lib</td>")
+            .contains("<td>1.0&lt;beta&gt;</td>")
+    }
+
     // --- Custom project name ---
 
     @Test
@@ -819,5 +846,111 @@ class UpdateThirdPartyLicensesTaskTest {
         assertThat(plaintext)
             .doesNotContain("org.internal:internal-lib")
             .contains("com.google.guava:guava")
+    }
+
+    // --- License decisions ---
+
+    /** A build reading the handwritten BOM, with [decision], a call of `decide`, in its extension block. */
+    private fun setupDeciding(decision: String) {
+        projectDir.resolve("settings.gradle.kts").writeText("""rootProject.name = "test-project"""")
+        projectDir.resolve("build.gradle.kts").writeText(
+            """
+            plugins {
+                java
+                id("com.hivemq.tools.license")
+            }
+            hivemqLicense {
+                thirdPartyLicenseDirectory.set(layout.buildDirectory.dir("tmp/third-party-licenses"))
+                $decision
+            }
+            tasks.named<com.hivemq.tools.license.gradle.UpdateThirdPartyLicensesTask>("updateThirdPartyLicenses") {
+                dependencyLicense.set(file("build/reports/cyclonedx/bom.json"))
+            }
+            """.trimIndent()
+        )
+        writeBom(
+            """
+            {
+              "components": [
+                {
+                  "group": "com.example",
+                  "name": "gpl-lib",
+                  "version": "1.0.0",
+                  "licenses": [
+                    { "license": { "id": "GPL-3.0", "url": "https://www.gnu.org/licenses/gpl-3.0.txt" } }
+                  ]
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+    }
+
+    @Test
+    fun `html output escapes the URL of a decision in the link and in its text`() {
+        val url = "https://example.com/terms?channel=stable&copy;=2026"
+        setupDeciding("""decide("com.example:gpl-lib", "LicenseRef-example", "commercial license", "$url")""")
+
+        gradleRunner().build()
+
+        // unescaped, a browser would read &copy; as the copyright sign and link elsewhere than the other outputs
+        val escaped = "https://example.com/terms?channel=stable&amp;copy;=2026"
+        val html = projectDir.resolve("build/tmp/third-party-licenses/licenses.html").readText()
+        assertThat(html).contains("""<a href="$escaped">$escaped</a>""").doesNotContain("stable&copy;")
+        val plaintext = projectDir.resolve("build/tmp/third-party-licenses/licenses").readText()
+        assertThat(plaintext).contains("| LicenseRef-example | $url\n")
+    }
+
+    @Test
+    fun `html output lists a decided license by its id with the URL of the decision`() {
+        setupDeciding(
+            """decide("com.example:gpl-lib", "LicenseRef-example", "commercial license", "https://example.com/terms")"""
+        )
+
+        gradleRunner().build()
+
+        val html = projectDir.resolve("build/tmp/third-party-licenses/licenses.html").readText()
+        assertThat(html).contains(
+            """
+            |        <td>com.example:gpl-lib</td>
+            |        <td>1.0.0</td>
+            |        <td>LicenseRef-example</td>
+            |        <td>
+            |            <a href="https://example.com/terms">https://example.com/terms</a>
+            |        </td>
+            """.trimMargin()
+        )
+        assertThat(html).doesNotContain("GPL").doesNotContain("commercial license")
+    }
+
+    @Test
+    fun `plaintext output lists a decided license by its id with the URL of the decision`() {
+        setupDeciding(
+            """decide("com.example:gpl-lib", "LicenseRef-example", "commercial license", "https://example.com/terms")"""
+        )
+
+        gradleRunner().build()
+
+        val plaintext = projectDir.resolve("build/tmp/third-party-licenses/licenses").readText()
+        val module = "%-74s".format("com.example:gpl-lib")
+        val version = "%-41s".format("1.0.0")
+        assertThat(plaintext).contains(" $module | $version | LicenseRef-example | https://example.com/terms\n")
+        // the reason stays in the build file, the report is for customers
+        assertThat(plaintext).doesNotContain("GPL").doesNotContain("commercial license")
+    }
+
+    @Test
+    fun `plaintext output lists a decided SPDX id in canonical form with its SPDX page when the decision has no URL`() {
+        setupDeciding("""decide("com.example:gpl-lib", "GPL-3.0", "reviewed for this module")""")
+
+        val result = gradleRunner().build()
+
+        val plaintext = projectDir.resolve("build/tmp/third-party-licenses/licenses").readText()
+        val module = "%-74s".format("com.example:gpl-lib")
+        val version = "%-41s".format("1.0.0")
+        // the id SPDX replaces the deprecated GPL-3.0 with, and its text, as for an override
+        val license = "GPL-3.0-only  | https://spdx.org/licenses/GPL-3.0-only.html"
+        assertThat(plaintext).contains(" $module | $version | $license\n")
+        assertThat(result.output).contains("com.example:gpl-lib under GPL-3.0-only (reviewed for this module)")
     }
 }

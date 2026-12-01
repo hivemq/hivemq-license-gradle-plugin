@@ -92,13 +92,24 @@ internal object BomFilter {
         list.removeIf { !seen.add(it) }
     }
 
-    /** Whether a BOM [component] declares at least one license, as the POM of a published module does. */
+    /**
+     * Whether a BOM [component] declares at least one license, as the POM of a published module does; an entry tagged
+     * `concluded`, which an earlier run or another tool wrote, declares nothing, as the license tasks read it.
+     */
     fun declaresLicense(component: JsonNode): Boolean = (component.get("licenses") as? ArrayNode)?.any { entry ->
-        // an entry with nothing in it, as another producer may write, says nothing
+        if (isConcluded(entry)) return@any false
         val license = entry.get("license")
+        // an entry with nothing in it, as another producer may write, says nothing
         listOf("id", "name", "url").any { !license?.get(it)?.textValue().isNullOrBlank() } ||
             !entry.get("expression")?.textValue().isNullOrBlank()
     } == true
+
+    /**
+     * Whether a license [entry] of a component is tagged `concluded`, inside a license object or next to an
+     * expression, as this plugin, another tool or an earlier run writes it.
+     */
+    fun isConcluded(entry: JsonNode): Boolean =
+        ((entry.get("license") as? ObjectNode) ?: entry).get("acknowledgement")?.textValue() == "concluded"
 
     /**
      * How CycloneDX failed to complete the Maven metadata of a BOM [component] (POM, parent or model), so that its

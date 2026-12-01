@@ -181,6 +181,9 @@ abstract class MergeSbomsTask : DefaultTask() {
                     merged.incompleteReasons.joinToString("; ")
             )
         }
+        for (warning in merged.warnings) {
+            logger.warn("The product SBOM '${product.name}' of task '$path' $warning")
+        }
         // the declared gap is the build's own, so it is told, not warned about, with the reasons the SBOM cannot carry
         if (merged.declaredGap.isNotEmpty()) {
             logger.lifecycle(

@@ -64,6 +64,25 @@ class SbomEnricherTest {
     private fun concludedList(expression: String): JsonNode =
         mapper.readTree("""[ { "expression": "$expression", "acknowledgement": "concluded" } ]""")
 
+    /** [details] with the license a decision names, [license] with [url], as the concluded one of `org.example:lib`. */
+    private fun deciding(license: String, url: String? = null) =
+        details.copy(concludedLicenses = mapOf("org.example:lib:1.0" to ConcludedLicense.Decided(license, url)))
+
+    /**
+     * `org.example:lib` 1.0 declaring Apache-2.0 and concluding [concluded], a license object as text, as a BOM that a
+     * tool already enriched carries it.
+     */
+    private fun alreadyConcluding(concluded: String) = """
+        {
+          "type": "library", "bom-ref": "pkg:maven/org.example/lib@1.0",
+          "group": "org.example", "name": "lib", "version": "1.0",
+          "licenses": [
+            { "license": { "id": "Apache-2.0", "acknowledgement": "declared" } },
+            { "license": $concluded }
+          ]
+        }
+    """.trimIndent()
+
     /** [details] with [ids] as the concluded licenses of `org.example:lib` in [version]. */
     private fun concluding(vararg ids: String, version: String = "1.0") =
         details.copy(concludedLicenses = mapOf("org.example:lib:$version" to ConcludedLicense.Elected(ids.toList())))
@@ -960,6 +979,17 @@ class SbomEnricherTest {
     }
 
     @Test
+    fun `drops the URL of a concluded license the BOM carries when the decision gives none`() {
+        val bom = bom(alreadyConcluding(OLD_URL_CONCLUSION))
+
+        val lib = enrich(bom, deciding("LicenseRef-x")).component("lib")
+
+        assertThat(lib["licenses"].last())
+            .isEqualTo(mapper.readTree("""{ "license": { "name": "LicenseRef-x", "acknowledgement": "concluded" } }"""))
+        assertThat(lib["licenses"]).hasSize(2)
+    }
+
+    @Test
     fun `keeps an expression license as it is without a concluded one`() {
         val withoutConcluded = details.copy(concludedLicenses = emptyMap())
 
@@ -985,6 +1015,78 @@ class SbomEnricherTest {
     }
 
     @Test
+    fun `removes a concluded license the BOM carries from a component it concludes nothing for`() {
+        val bom = bom(alreadyConcluding("""{ "id": "MIT", "acknowledgement": "concluded" }"""))
+
+        val lib = enrich(bom, details.copy(concludedLicenses = emptyMap())).component("lib")
+
+        // what another tool or an earlier run concluded is not what this build concludes
+        assertThat(lib["licenses"])
+            .isEqualTo(mapper.readTree("""[ { "license": { "id": "Apache-2.0", "acknowledgement": "declared" } } ]"""))
+    }
+
+    @Test
+    fun `removes a license list that holds only a concluded expression from a component it concludes nothing for`() {
+        val components = """
+            {
+              "type": "library", "bom-ref": "pkg:maven/org.example/lib@1.0",
+              "group": "org.example", "name": "lib", "version": "1.0",
+              "licenses": [ { "expression": "$CHOICE_EXPRESSION", "acknowledgement": "concluded" } ]
+            }
+        """.trimIndent()
+
+        val lib = enrich(bom(components), details.copy(concludedLicenses = emptyMap())).component("lib")
+
+        assertThat(lib.has("licenses")).isFalse()
+    }
+
+    @Test
+    fun `replaces a concluded expression the BOM carries by the elected ones`() {
+        // as an earlier run writes a component concluded as one expression, in place of its declared entries
+        val components = """
+            {
+              "type": "library", "bom-ref": "pkg:maven/org.example/lib@1.0",
+              "group": "org.example", "name": "lib", "version": "1.0",
+              "licenses": [ { "expression": "MIT OR ISC", "acknowledgement": "concluded" } ]
+            }
+        """.trimIndent()
+
+        val lib = enrich(bom(components), concluding("ISC")).component("lib")
+
+        assertThat(lib["licenses"].map { it["license"]["id"].asText() to it["license"]["acknowledgement"].asText() })
+            .containsExactly("ISC" to "concluded")
+    }
+
+    @Test
+    fun `replaces a concluded license the BOM carries by the elected ones`() {
+        val bom = bom(alreadyConcluding("""{ "id": "MIT", "acknowledgement": "concluded" }"""))
+
+        val lib = enrich(bom, concluding("ISC", "BSD-3-Clause")).component("lib")
+
+        // what another tool or an earlier run concluded gives way to what the plugin concludes now
+        assertThat(lib["licenses"].map { it["license"]["id"].asText() to it["license"]["acknowledgement"].asText() })
+            .containsExactly("Apache-2.0" to "declared", "ISC" to "concluded", "BSD-3-Clause" to "concluded")
+    }
+
+    @Test
+    fun `replaces a concluded license the BOM carries by the one the decision names`() {
+        val bom = bom(alreadyConcluding("""{ "id": "MIT", "acknowledgement": "concluded" }"""))
+
+        val lib = enrich(bom, deciding("LicenseRef-x")).component("lib")
+
+        // the declared entry stays with its tag, and only the decision is concluded
+        val expected = mapper.readTree(
+            """
+            [
+              { "license": { "id": "Apache-2.0", "acknowledgement": "declared" } },
+              { "license": { "name": "LicenseRef-x", "acknowledgement": "concluded" } }
+            ]
+            """
+        )
+        assertThat(lib["licenses"]).isEqualTo(expected)
+    }
+
+    @Test
     fun `replaces a declared expression by the concluded expression`() {
         val lib = enrich(bom(EXPRESSION_COMPONENT), concludingExpression(EXPRESSION_CANONICAL)).component("lib")
 
@@ -1004,6 +1106,17 @@ class SbomEnricherTest {
 
         // a CycloneDX 1.6 license list cannot hold them next to an expression, which names every alternative anyway
         assertThat(lib["licenses"]).isEqualTo(concludedChoiceList)
+    }
+
+    @Test
+    fun `replaces the URL of a concluded license the BOM carries by the URL of the decision`() {
+        val bom = bom(alreadyConcluding(OLD_URL_CONCLUSION))
+
+        val lib = enrich(bom, deciding("LicenseRef-x", "https://new.example")).component("lib")
+
+        val expected = """{ "name": "LicenseRef-x", "url": "https://new.example", "acknowledgement": "concluded" }"""
+        assertThat(lib["licenses"].last()).isEqualTo(mapper.readTree("""{ "license": $expected }"""))
+        assertThat(lib["licenses"]).hasSize(2)
     }
 
     @Test
@@ -1042,6 +1155,89 @@ class SbomEnricherTest {
         assertThat(concluded["name"]?.asText()).isEqualTo("Public Domain")
         assertThat(concluded.has("id")).isFalse()
         assertThat(concluded["acknowledgement"].asText()).isEqualTo("concluded")
+    }
+
+    @Test
+    fun `writes a decided license next to a declared expression, which becomes a named entry`() {
+        val lib = enrich(bom(EXPRESSION_COMPONENT), deciding("CDDL-1.0")).component("lib")
+
+        // a CycloneDX 1.6 license list holds either license objects or one expression
+        val expected = mapper.readTree(
+            """
+            [
+              { "license": { "name": "$EXPRESSION", "acknowledgement": "declared" } },
+              { "license": { "id": "CDDL-1.0", "acknowledgement": "concluded" } }
+            ]
+            """
+        )
+        assertThat(lib["licenses"]).isEqualTo(expected)
+    }
+
+    @Test
+    fun `writes a decided license reference by name with its URL next to the declared licenses`() {
+        val decided = deciding("LicenseRef-example-commercial", "https://example.com/terms")
+
+        val lib = enrich(with = decided).component("lib")
+
+        // CycloneDX 1.6 takes only SPDX ids as an id, and the declared license stays as the POM gives it
+        val expected = mapper.readTree(
+            """
+            [
+              { "license": { "id": "Apache-2.0", "acknowledgement": "declared" } },
+              {
+                "license": {
+                  "name": "LicenseRef-example-commercial", "url": "https://example.com/terms",
+                  "acknowledgement": "concluded"
+                }
+              }
+            ]
+            """
+        )
+        assertThat(lib["licenses"]).isEqualTo(expected)
+    }
+
+    @Test
+    fun `writes a decided license reference without a URL by name alone`() {
+        val lib = enrich(with = deciding("LicenseRef-example-commercial")).component("lib")
+
+        assertThat(lib["licenses"].last()).isEqualTo(
+            mapper.readTree(
+                """{ "license": { "name": "LicenseRef-example-commercial", "acknowledgement": "concluded" } }"""
+            )
+        )
+    }
+
+    @Test
+    fun `writes a decided SPDX id by id alone when the decision gives no URL`() {
+        val lib = enrich(with = deciding("Apache-2.0")).component("lib")
+
+        // as an elected license is written
+        val expected = mapper.readTree(
+            """
+            [
+              { "license": { "id": "Apache-2.0", "acknowledgement": "declared" } },
+              { "license": { "id": "Apache-2.0", "acknowledgement": "concluded" } }
+            ]
+            """
+        )
+        assertThat(lib["licenses"]).isEqualTo(expected)
+    }
+
+    @Test
+    fun `writes a decided SPDX id by id with the URL of the decision`() {
+        val lib = enrich(with = deciding("Apache-2.0", "https://example.com/record")).component("lib")
+
+        assertThat(lib["licenses"].last()).isEqualTo(
+            mapper.readTree(
+                """
+                {
+                  "license": {
+                    "id": "Apache-2.0", "url": "https://example.com/record", "acknowledgement": "concluded"
+                  }
+                }
+                """
+            )
+        )
     }
 
     @Test
@@ -1132,6 +1328,37 @@ class SbomEnricherTest {
     }
 
     @Test
+    fun `is idempotent for a decided license reference`() {
+        val decided = deciding("LicenseRef-example-commercial", "https://example.com/terms")
+        val once = SbomEnricher.enrich(BomJson.read(bom(EXPRESSION_COMPONENT)), decided)
+
+        val twice = SbomEnricher.enrich(once.deepCopy(), decided)
+
+        assertThat(twice.toString()).isEqualTo(once.toString())
+    }
+
+    @Test
+    fun `is idempotent for a decided license that replaces a concluded one the BOM carries`() {
+        val bom = bom(alreadyConcluding("""{ "id": "MIT", "acknowledgement": "concluded" }"""))
+        val decided = deciding("LicenseRef-x", "https://example.com/terms")
+        val once = SbomEnricher.enrich(BomJson.read(bom), decided)
+
+        val twice = SbomEnricher.enrich(once.deepCopy(), decided)
+
+        assertThat(twice.toString()).isEqualTo(once.toString())
+    }
+
+    @Test
+    fun `is idempotent for a decided SPDX id`() {
+        val decided = deciding("CDDL-1.0")
+        val once = SbomEnricher.enrich(BomJson.read(bom(EXPRESSION_COMPONENT)), decided)
+
+        val twice = SbomEnricher.enrich(once.deepCopy(), decided)
+
+        assertThat(twice.toString()).isEqualTo(once.toString())
+    }
+
+    @Test
     fun `is idempotent for a gap in a BOM without a dependency graph`() {
         val incomplete = details.copy(incompleteReasons = listOf(FILE_DEPENDENCY))
         val once = SbomEnricher.enrich(BomJson.read(NO_GRAPH.toByteArray()), incomplete)
@@ -1157,6 +1384,17 @@ class SbomEnricherTest {
         val once = SbomEnricher.enrich(BomJson.read(bom()), incomplete)
 
         val twice = SbomEnricher.enrich(once.deepCopy(), incomplete)
+
+        assertThat(twice.toString()).isEqualTo(once.toString())
+    }
+
+    @Test
+    fun `is idempotent for elected licenses that replace a concluded one the BOM carries`() {
+        val bom = bom(alreadyConcluding("""{ "id": "MIT", "acknowledgement": "concluded" }"""))
+        val elected = concluding("ISC", "BSD-3-Clause")
+        val once = SbomEnricher.enrich(BomJson.read(bom), elected)
+
+        val twice = SbomEnricher.enrich(once.deepCopy(), elected)
 
         assertThat(twice.toString()).isEqualTo(once.toString())
     }
@@ -1206,6 +1444,12 @@ class SbomEnricherTest {
             "expression license with a concluded one" to (bom(EXPRESSION_COMPONENT) to cddl),
             "expression license without a concluded one" to
                 (bom(EXPRESSION_COMPONENT) to details.copy(concludedLicenses = emptyMap())),
+            "decided SPDX id" to (bom() to deciding("Apache-2.0")),
+            "decided SPDX id with a URL" to (bom() to deciding("Apache-2.0", "https://example.com/record")),
+            "decided license reference with a URL" to
+                (bom() to deciding("LicenseRef-example-commercial", "https://example.com/terms")),
+            "decided license reference without a URL" to (bom() to deciding("LicenseRef-example-commercial")),
+            "decided license next to a declared expression" to (bom(EXPRESSION_COMPONENT) to deciding("CDDL-1.0")),
         )
 
         for ((name, variant) in variants) {
@@ -1229,6 +1473,10 @@ class SbomEnricherTest {
 
         // the two alternatives of jakarta.annotation-api in current SPDX form
         const val CHOICE_EXPRESSION = "EPL-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0"
+
+        // a concluded license object with a URL, as an earlier decision writes it
+        const val OLD_URL_CONCLUSION =
+            """{ "name": "LicenseRef-x", "url": "https://old.example", "acknowledgement": "concluded" }"""
 
         // what the plugin reports for a jar on the classpath that is no module, which CycloneDX leaves out
         const val FILE_DEPENDENCY = "runtimeClasspath has file dependencies: vendored.jar"
@@ -1352,4 +1600,5 @@ class SbomEnricherTest {
             )
         }
     }
+
 }

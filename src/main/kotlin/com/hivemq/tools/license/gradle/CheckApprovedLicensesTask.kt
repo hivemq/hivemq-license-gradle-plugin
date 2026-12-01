@@ -33,6 +33,7 @@ abstract class CheckApprovedLicensesTask : LicenseResolvingTask() {
     @TaskAction
     protected fun run() {
         val entries = resolveLicenses()
-        logger.lifecycle("All ${entries.size} dependencies have approved licenses.")
+        val decided = if (licenseDecisions.get().isEmpty()) "" else " or license decisions"
+        logger.lifecycle("All ${entries.size} dependencies have approved licenses$decided.")
     }
 }

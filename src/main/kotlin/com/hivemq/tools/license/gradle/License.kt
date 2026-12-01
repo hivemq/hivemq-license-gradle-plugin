@@ -20,7 +20,20 @@ interface License {
     val url: String?
 }
 
-enum class KnownLicense(val id: String, override val fullName: String, override val url: String) : License {
+/**
+ * A license the resolver resolves a dependency to and the reports list by its [id]: an approved one, [KnownLicense],
+ * or the one a [LicenseDecision] names, [DecidedLicense].
+ */
+sealed interface ResolvedLicense : License {
+    /** The SPDX id, or the `LicenseRef-` of a decision, that the reports and the SBOM write. */
+    val id: String
+}
+
+enum class KnownLicense(
+    override val id: String,
+    override val fullName: String,
+    override val url: String,
+) : ResolvedLicense {
     APACHE_2_0("Apache-2.0", "Apache License 2.0", "https://spdx.org/licenses/Apache-2.0.html"),
     BLUE_OAK_1_0_0("BlueOak-1.0.0", "Blue Oak Model License 1.0.0", "https://spdx.org/licenses/BlueOak-1.0.0.html"),
     BOUNCY_CASTLE("MIT", "Bouncy Castle Licence", "https://www.bouncycastle.org/licence.html"),
@@ -75,3 +88,34 @@ enum class KnownLicense(val id: String, override val fullName: String, override 
 }
 
 data class UnknownLicense(override val fullName: String, override val url: String?) : License
+
+/**
+ * The license a [LicenseDecision] names for a module, approved or not: an SPDX id the module declares, in canonical
+ * form, or a `LicenseRef-` for terms of our own; [decisionUrl] is the decision's URL.
+ */
+data class DecidedLicense(override val id: String, val decisionUrl: String?) : ResolvedLicense {
+    /** A decision gives no full name, so the license is known by its [id] alone. */
+    override val fullName: String get() = id
+
+    /** Whether [id] is a `LicenseRef-` for terms of our own rather than an SPDX id. */
+    val reference: Boolean get() = isReference(id)
+
+    /**
+     * The decision's URL; without one, the page of an SPDX id, from the approved list or else from the SPDX license
+     * list, so that the reports name a text for it as they do for an override, and nothing for a `LicenseRef-`.
+     */
+    override val url: String?
+        get() = when {
+            decisionUrl != null -> decisionUrl
+            reference -> null
+            else -> LicenseResolver.knownLicense(id)?.url ?: "https://spdx.org/licenses/$id.html"
+        }
+
+    companion object {
+        /** How a decision names terms of our own: the prefix of an SPDX license reference, in the case SPDX writes. */
+        internal const val REFERENCE_PREFIX = "LicenseRef-"
+
+        /** Whether the decided [id] is such a reference; any other one is an id of the SPDX license list. */
+        internal fun isReference(id: String) = id.startsWith(REFERENCE_PREFIX)
+    }
+}

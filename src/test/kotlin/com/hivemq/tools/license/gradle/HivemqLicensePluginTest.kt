@@ -233,6 +233,107 @@ class HivemqLicensePluginTest {
     }
 
     @Test
+    fun `decide adds a license decision that the license tasks and every SBOM task get`() {
+        setup(
+            """
+            hivemqLicense {
+                decide("org.example:lib", "LicenseRef-example", "commercial license", "https://example.com/terms")
+                decide("org.example:other", "GPL-3.0-only", "reviewed for this module")
+            }
+            tasks.register<com.hivemq.tools.license.gradle.sbom.GenerateSbomTask>("generateOtherSbom")
+            tasks.register("printDecisions") {
+                doLast {
+                    val type = com.hivemq.tools.license.gradle.LicenseResolvingTask::class.java
+                    println("extension=" + hivemqLicense.licenseDecisions.get())
+                    for (name in listOf(
+                        "checkApprovedLicenses", "updateThirdPartyLicenses", "generateSbom", "generateOtherSbom"
+                    )) {
+                        println(name + "=" + tasks.named(name, type).get().licenseDecisions.get())
+                    }
+                }
+            }
+            """.trimIndent()
+        )
+
+        val result = gradleRunner("printDecisions").build()
+
+        val expected = "{org.example:lib=LicenseDecision(license=LicenseRef-example, reason=commercial license, " +
+            "url=https://example.com/terms), org.example:other=LicenseDecision(license=GPL-3.0-only, " +
+            "reason=reviewed for this module, url=null)}"
+        assertThat(result.output)
+            .contains("extension=$expected")
+            .contains("checkApprovedLicenses=$expected")
+            .contains("updateThirdPartyLicenses=$expected")
+            .contains("generateSbom=$expected")
+            .contains("generateOtherSbom=$expected")
+    }
+
+    @Test
+    fun `decide replaces an earlier decision for the same module`() {
+        setup(
+            """
+            hivemqLicense {
+                decide("org.example:lib", "LicenseRef-old", "first reason")
+                decide("org.example:lib", "LicenseRef-new", "second reason", "https://example.com/terms")
+            }
+            tasks.register("printDecisions") {
+                doLast { println("extension=" + hivemqLicense.licenseDecisions.get()) }
+            }
+            """.trimIndent()
+        )
+
+        val result = gradleRunner("printDecisions").build()
+
+        assertThat(result.output).contains(
+            "extension={org.example:lib=LicenseDecision(license=LicenseRef-new, reason=second reason, " +
+                "url=https://example.com/terms)}"
+        )
+    }
+
+    @Test
+    fun `decide takes a URL or none from a Groovy build script`() {
+        projectDir.resolve("settings.gradle").writeText("rootProject.name = 'test-project'")
+        projectDir.resolve("build.gradle").writeText(
+            """
+            plugins {
+                id 'java'
+                id 'com.hivemq.tools.license'
+            }
+            hivemqLicense {
+                decide('org.example:lib', 'LicenseRef-example', 'commercial license')
+                decide('org.example:other', 'LicenseRef-other', 'reviewed', 'https://example.com/terms')
+            }
+            tasks.named('updateThirdPartyLicenses') {
+                decide('org.example:task-lib', 'LicenseRef-task', 'reviewed for this task')
+            }
+            tasks.register('printDecisions') {
+                doLast {
+                    println('extension=' + hivemqLicense.licenseDecisions.get())
+                    println('task=' + tasks.updateThirdPartyLicenses.licenseDecisions.get())
+                    println('built=' + new com.hivemq.tools.license.gradle.LicenseDecision('LicenseRef-x', 'why'))
+                }
+            }
+            """.trimIndent()
+        )
+
+        val result = gradleRunner("printDecisions").build()
+
+        // Groovy prints a map as [key:value, ...]
+        val extension = result.output.lines().single { it.startsWith("extension=") }
+        assertThat(extension)
+            .contains(
+                "org.example:lib:LicenseDecision(license=LicenseRef-example, reason=commercial license, url=null)"
+            )
+            .contains(
+                "org.example:other:LicenseDecision(license=LicenseRef-other, reason=reviewed, " +
+                    "url=https://example.com/terms)"
+            )
+        assertThat(result.output.lines().single { it.startsWith("task=") })
+            .contains("org.example:task-lib:LicenseDecision(license=LicenseRef-task, reason=reviewed for this task")
+        assertThat(result.output).contains("built=LicenseDecision(license=LicenseRef-x, reason=why, url=null)")
+    }
+
+    @Test
     fun `checkApprovedLicenses succeeds with valid BOM`() {
         setup()
 

@@ -193,6 +193,32 @@ class LicenseResolverMetadataTest {
     }
 
     @Test
+    fun `SPDX_EXCEPTIONS are all ids that CycloneDX takes as a license id, where it lists them next to the licenses`() {
+        // a copy of the SPDX exception list must not drift from the list CycloneDX checks a license id against
+        assertThat(LicenseResolver.SPDX_EXCEPTIONS).hasSize(86)
+        assertThat(LicenseResolver.SPDX_LICENSE_LIST.keys).containsAll(LicenseResolver.SPDX_EXCEPTIONS)
+        assertThat(LicenseResolver.SPDX_EXCEPTIONS).contains("classpath-exception-2.0")
+            .doesNotContain("cal-1.0-combined-work-exception")
+    }
+
+    @Test
+    fun `SPDX_EXCEPTIONS come from the SPDX list version that CycloneDX checks a license id against`() {
+        // a newer cyclonedx-core-java may bring exceptions the copy lacks, which the subset check above cannot see
+        val header = checkNotNull(LicenseResolver::class.java.getResourceAsStream("spdx-exceptions.txt")) {
+            "The SPDX exception list of the plugin, spdx-exceptions.txt, is not on the classpath"
+        }.bufferedReader().use { it.readLine() }
+        // its $comment reads "v<schema version>-<SPDX list version>", such as v1.1-3.29.0
+        val comment = checkNotNull(LicenseResolver.readSpdxSchema()[$$"$comment"]) {
+            $$"spdx.schema.json has no $comment naming its SPDX list"
+        }
+        val spdxVersion = comment.asText().substringAfterLast('-')
+
+        assertThat(header)
+            .describedAs("spdx-exceptions.txt, to refresh from json/exceptions.json of SPDX license list $spdxVersion")
+            .endsWith("version $spdxVersion")
+    }
+
+    @Test
     fun `SPDX_ID_MAP maps known SPDX IDs`() {
         assertThat(LicenseResolver.SPDX_ID_MAP["Apache-2.0"]).isEqualTo(KnownLicense.APACHE_2_0)
         assertThat(LicenseResolver.SPDX_ID_MAP["MIT"]).isEqualTo(KnownLicense.MIT)
