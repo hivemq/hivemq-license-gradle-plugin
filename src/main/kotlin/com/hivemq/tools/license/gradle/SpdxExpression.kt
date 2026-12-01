@@ -362,7 +362,8 @@ internal class SpdxExpression(expression: String) {
             RegexOption.IGNORE_CASE,
         )
         private val ID_STRING = Regex("""[A-Za-z0-9.-]+""")
-        private val REFERENCE_PREFIX = Regex("""^(LicenseRef|DocumentRef)-""", RegexOption.IGNORE_CASE)
+        /** The start of a license reference, in any letter case, as SPDX matches it. */
+        val REFERENCE_PREFIX = Regex("""^(LicenseRef|DocumentRef)-""", RegexOption.IGNORE_CASE)
         private val LICENSE_REFERENCE =
             Regex("""(DocumentRef-[A-Za-z0-9.-]+:)?LicenseRef-[A-Za-z0-9.-]+""", RegexOption.IGNORE_CASE)
         private val OPERATORS = listOf("AND", "OR", "WITH")

@@ -12,8 +12,21 @@ Gradle plugin that generates and validates third-party license reports from Cycl
 
 ## Key Files
 
-- `src/main/kotlin/com/hivemq/tools/license/gradle/License.kt` — `KnownLicense` enum (alphabetically ordered) and `UnknownLicense` data class
+- `src/main/kotlin/com/hivemq/tools/license/gradle/License.kt`, `KnownLicense` enum (alphabetically ordered),
+  `UnknownLicense` data class, and `ResolvedLicense`, what a resolved dependency is used under: a `KnownLicense` or the
+  `DecidedLicense` of a license decision
+- `src/main/kotlin/com/hivemq/tools/license/gradle/LicenseDecision.kt`, the value of `hivemqLicense.licenseDecisions`
+  (filled by `decide`): the license a module is used under, an SPDX id it declares, which has to be on the SPDX license
+  list (the `spdx.schema.json` of cyclonedx-core-java), or a `LicenseRef-`, and why; `LicenseResolver` checks and
+  applies it before anything else, `LicenseResolvingTask` logs the decided modules with their reasons
+- `src/main/kotlin/com/hivemq/tools/license/gradle/WebUrl.kt`, `isWebUrl`, the absolute http(s) URL rule that the SBOM
+  creator and the URL of a license decision share
 - `src/main/kotlin/com/hivemq/tools/license/gradle/LicenseResolver.kt`, `LICENSE_ORDER` (priority-ordered), `BUILT_IN_LICENSES`, `BUILT_IN_EXPRESSIONS` (the reviewed multi-license modules), `SPDX_ID_MAP`, license resolution logic
+- `src/main/resources/com/hivemq/tools/license/gradle/spdx-exceptions.txt`, the SPDX license exception ids of the SPDX
+  license list version its header names (`SPDX_EXCEPTIONS` in `LicenseResolver`), which a license decision may not name
+  although the CycloneDX enum of license ids (`SPDX_LICENSE_LIST`) lists them next to the licenses; update it with a new
+  SPDX list, and `LicenseResolverMetadataTest` checks that every id is in that enum and that the header names the SPDX
+  list version of that enum
 - `src/main/kotlin/com/hivemq/tools/license/gradle/SpdxExpression.kt`, the SPDX expression parser: the ways an expression can be satisfied (for approval) and its syntax tree, with the canonical form the SBOM writes and the replacements of deprecated SPDX ids
 - `src/main/kotlin/com/hivemq/tools/license/gradle/OwnModules.kt`, classifies the modules of the build's own groups (public: listed, internal: left out, neither: the build fails) and holds the HiveMQ defaults of both lists
 - `src/main/kotlin/com/hivemq/tools/license/gradle/HivemqLicenseExtension.kt` — Plugin extension configuration
@@ -29,7 +42,7 @@ Gradle plugin that generates and validates third-party license reports from Cycl
 - `src/main/kotlin/com/hivemq/tools/license/gradle/sbom/GitCommand.kt`, runs git for both value sources with untranslated messages, and gives null when git cannot be started
 - `src/main/kotlin/com/hivemq/tools/license/gradle/sbom/SbomEnricher.kt`, adds the BSI TR-03183-2 fields, the concluded licenses and the provided-by-host label of identified components to the BOM before `SbomNormalizer` rewrites it
 - `src/main/kotlin/com/hivemq/tools/license/gradle/sbom/SbomDetails.kt`, what the build tells the enricher: the creator, the file names of the resolved components, the concluded licenses and why the dependency graph is incomplete
-- `src/main/kotlin/com/hivemq/tools/license/gradle/sbom/ConcludedLicense.kt`, our reviewed license as the SBOM writes it: the elected licenses as one object each, or one SPDX expression that replaces the declared entries (`ResolvedDependency.declaredExpression` in `LicenseResolver.kt` says when)
+- `src/main/kotlin/com/hivemq/tools/license/gradle/sbom/ConcludedLicense.kt`, our reviewed license as the SBOM writes it: the elected licenses as one object each, one SPDX expression that replaces the declared entries (`ResolvedDependency.declaredExpression` in `LicenseResolver.kt` says when), or the license a decision names, for every version of its module except an identified component in a version the license tasks did not resolve
 - `src/main/kotlin/com/hivemq/tools/license/gradle/sbom/BomJson.kt`, reads the BOM so that the enricher, the normalizer and the task reject a bad file the same way
 - `src/main/kotlin/com/hivemq/tools/license/gradle/sbom/SbomMerger.kt`, the flat merge of per-component SBOMs into a product SBOM: reads the parts (sorted by name), unites components by `bom-ref`, settles hash and concluded-license conflicts (`licenseConflicts`), applies what `ProductCompleteness` finds (repoints and drops replaced identified components, keeps the provided-by-host label only while every part that lists the component labels it) and assembles the document
 - `src/main/kotlin/com/hivemq/tools/license/gradle/sbom/ProductCompleteness.kt`, what the parts leave open: identified components (only those labelled `hivemq:sbom:provided-by-host`, see `SbomEnricher.PROVIDED_BY_HOST`) that a host part (`hostParts`) fills by the exact `bom-ref` or by the one other version of the package, the gaps that open the whole graph, and the warning with its remedy
@@ -43,6 +56,11 @@ Gradle plugin that generates and validates third-party license reports from Cycl
 - A module whose BOM lists several licenses fails without a `BUILT_IN_EXPRESSIONS` entry: check its POM's `<comments>`, then add it to the `choice(...)` group of its expression (modules sorted), or, when the list does not declare the expression itself (licenses that apply together, a license given by name only), through `replacement(...)` with the list as CycloneDX writes it; a module whose versions declare different lists gets one expression per list
 - Tests are organized by section with comment headers (e.g., `// --- Section ---`) and sorted alphabetically within sections
 - Test classes touched when adding a license: `LicenseTest`, `LicenseResolverMetadataTest`, `LicenseResolverConvertLicenseTest`, `LicenseResolverChooseLicenseTest`; the resolver, the expression parser, the build service and the plugin wiring have their own (`LicenseResolverResolveLicensesTest`, `SpdxExpressionTest`, `BomTaskOutcomeServiceTest`, `HivemqLicensePluginIntegrationTest`), `BuiltInExpressionsIntegrationTest` resolves every `BUILT_IN_EXPRESSIONS` module from its published POM's license list through the real CycloneDX plugin and needs a fixture for every new table entry, and `BomUpToDateIntegrationTest` covers when the BOM task runs again; the SBOM has `SbomNormalizerTest`, `ConcludedLicenseTest`, `SbomEnricherTest`, `GenerateSbomTaskTest`, `GenerateSbomIntegrationTest`, `SbomTimestampSourceTest` and `SbomVcsUrlSourceTest`
+- Test classes touched when changing license decisions: the `license decisions` section of
+  `LicenseResolverResolveLicensesTest`, the decided cases of `LicenseTest`, `ConcludedLicenseTest`, `SbomEnricherTest`
+  and `UpdateThirdPartyLicensesTaskTest`, the wiring in `HivemqLicensePluginTest`, `CheckApprovedLicensesTaskTest`,
+  `GenerateSbomTaskTest` and `PnpmFrontendLicensesIntegrationTest`, and the TestKit test of
+  `GenerateSbomIntegrationTest`
 - Test classes touched when changing the merge: `SbomMergerTest` (also the entry point for `ProductCompleteness`), `MergeSbomsTaskTest`, `MergeSbomsIntegrationTest`
 
 ## Adding a New License

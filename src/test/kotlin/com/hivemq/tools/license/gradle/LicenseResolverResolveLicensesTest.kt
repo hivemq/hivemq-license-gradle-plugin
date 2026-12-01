@@ -88,6 +88,27 @@ class LicenseResolverResolveLicensesTest {
 
     private fun expressionEntry(expression: String) = """{ "expression": "$expression" }"""
 
+    /** A license entry for [spdxId] tagged [acknowledgement], as a BOM that is already enriched carries it. */
+    private fun taggedIdEntry(spdxId: String, acknowledgement: String) =
+        """{ "license": { "id": "$spdxId", "acknowledgement": "$acknowledgement" } }"""
+
+    /** The dependencies of [bom] resolved with the license [decisions], the [overrides] and the [provided] modules. */
+    private fun resolveDeciding(
+        bom: File,
+        vararg decisions: Pair<String, LicenseDecision>,
+        overrides: Map<String, String> = emptyMap(),
+        provided: Set<String> = emptySet(),
+    ) = LicenseResolver.resolveLicenses(
+        bom, defaultIgnoredPrefixes, defaultAllowedArtifacts,
+        overriddenLicenses = overrides,
+        licenseDecisions = mapOf(*decisions),
+        providedModules = provided,
+    )
+
+    /** A decision for `com.example:lib` naming [license], with a reason and, when given, a [url]. */
+    private fun decidingLib(license: String, url: String? = null) =
+        "com.example:lib" to LicenseDecision(license, "reviewed for this module", url)
+
     /**
      * Eleven pairs of distinct approved licenses joined by AND: 2048 ways to be satisfied, none covering another, more
      * than the parser keeps.
@@ -2587,6 +2608,558 @@ class LicenseResolverResolveLicensesTest {
         assertThat(lib.declaredExpression).isEqualTo("EPL-2.0 OR Apache-2.0")
     }
 
+    // --- licenses an enriched BOM concludes already ---
+
+    @Test
+    fun `approves a component by its declared license, leaving out a concluded one`() {
+        val lib = libWith(taggedIdEntry("MIT", "declared"), taggedIdEntry("GPL-3.0-only", "concluded"))
+
+        // counted, the concluded entry would make a list of two licenses that needs a review
+        assertThat(lib.licenses).containsExactly(KnownLicense.MIT)
+        assertThat(lib.declaredExpression).isNull()
+    }
+
+    @Test
+    fun `fails on a component the BOM only concludes, saying so`() {
+        val concluded = "EPL-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0"
+        // as generateSbom writes a component concluded as one expression, without its declared entries
+        val bom = writeEntriesBom("""{ "expression": "$concluded", "acknowledgement": "concluded" }""")
+
+        assertThatThrownBy { LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(
+                "No license found for 'com.example:lib:1.0.0' (the BOM only concludes '$concluded', which the " +
+                    "license tasks do not read as declared)"
+            )
+    }
+
+    @Test
+    fun `fails on a component whose only approved license is a concluded one`() {
+        val bom = writeEntriesBom(taggedIdEntry("GPL-3.0-only", "declared"), taggedIdEntry("MIT", "concluded"))
+
+        assertThatThrownBy { LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("License not on the approved list for 'com.example:lib:1.0.0': GPL-3.0-only")
+    }
+
+    @Test
+    fun `leaves out a concluded expression like a concluded license object`() {
+        val concluded = """{ "expression": "Apache-2.0 OR GPL-3.0-only", "acknowledgement": "concluded" }"""
+
+        val lib = libWith(idEntry("MIT"), concluded)
+
+        assertThat(lib.licenses).containsExactly(KnownLicense.MIT)
+        assertThat(lib.declaredExpression).isNull()
+    }
+
+    @Test
+    fun `reads a license object without a tag of its own as declared, whatever its entry says`() {
+        val lib = libWith("""{ "license": { "id": "MIT" }, "acknowledgement": "concluded" }""")
+
+        // a license object carries its tag inside, as BomFilter.isConcluded reads it for the SBOM
+        assertThat(lib.licenses).containsExactly(KnownLicense.MIT)
+    }
+
+    @Test
+    fun `reads an entry tagged declared like an untagged one, also for a built-in expression`() {
+        val bom = writeModuleBom(
+            "org.locationtech.jts", "jts-core", taggedIdEntry("EPL-2.0", "declared"), idEntry("BSD-3-Clause"),
+        )
+
+        // the BOM the plugin's own task writes tags nothing, so an entry with a tag of declared counts the same
+        val lib = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
+            .getValue("org.locationtech.jts:jts-core")
+
+        assertThat(lib.licenses).containsExactly(KnownLicense.BSD_3_CLAUSE)
+        assertThat(lib.declaredExpression).isEqualTo("EPL-2.0 OR BSD-3-Clause")
+    }
+
+    // --- license decisions ---
+
+    @Test
+    fun `accepts a declared license that a decision names by the id SPDX replaces it with`() {
+        val bom = writeEntriesBom(idEntry("GPL-3.0"))
+
+        val lib = resolveDeciding(bom, decidingLib("GPL-3.0-only")).getValue("com.example:lib")
+
+        assertThat(lib.licenses).containsExactly(DecidedLicense("GPL-3.0-only", null))
+        assertThat(lib.declaredExpression).isNull()
+    }
+
+    @Test
+    fun `accepts a declared license that a decision names in another letter case, in that of the SPDX license list`() {
+        val bom = writeEntriesBom(idEntry("gpl-3.0-ONLY"))
+
+        val lib = resolveDeciding(bom, decidingLib("Gpl-3.0-Only")).getValue("com.example:lib")
+
+        // the SBOM writes the id, and the CycloneDX schema takes SPDX ids in their own letter case only
+        assertThat(lib.licenses).containsExactly(DecidedLicense("GPL-3.0-only", null))
+    }
+
+    @Test
+    fun `accepts a license reference for a module that declares no license`() {
+        val bom = writeEntriesBom()
+
+        val lib = resolveDeciding(bom, decidingLib("LicenseRef-example")).getValue("com.example:lib")
+
+        assertThat(lib.licenses).containsExactly(DecidedLicense("LicenseRef-example", null))
+    }
+
+    @Test
+    fun `accepts a license reference for terms of our own whatever the module declares`() {
+        val bom = writeEntriesBom(idEntry("GPL-3.0"))
+        val url = "https://example.com/terms"
+
+        val lib = resolveDeciding(bom, decidingLib("LicenseRef-example-commercial-1.0", url))
+            .getValue("com.example:lib")
+
+        assertThat(lib.licenses)
+            .containsExactly(DecidedLicense("LicenseRef-example-commercial-1.0", url))
+        assertThat(lib.declaredExpression).isNull()
+    }
+
+    @Test
+    fun `accepts a license that a declared expression repeats, as it satisfies every operand`() {
+        val bom = writeEntriesBom(expressionEntry("MIT AND MIT"))
+
+        val lib = resolveDeciding(bom, decidingLib("MIT")).getValue("com.example:lib")
+
+        assertThat(lib.licenses).containsExactly(DecidedLicense("MIT", null))
+    }
+
+    @Test
+    fun `accepts a license that one alternative of a declared expression names, whatever the others join with AND`() {
+        val bom = writeEntriesBom(expressionEntry("(MIT AND BSD-3-Clause) OR GPL-3.0-only"))
+
+        val lib = resolveDeciding(bom, decidingLib("GPL-3.0-only")).getValue("com.example:lib")
+
+        assertThat(lib.licenses).containsExactly(DecidedLicense("GPL-3.0-only", null))
+    }
+
+    @Test
+    fun `accepts a license that satisfies a declared conjunction on its own`() {
+        val bom = writeEntriesBom(expressionEntry("MIT AND (Apache-2.0 OR MIT)"))
+
+        // MIT is one of the ways the expression allows, as the approval reads it too
+        val lib = resolveDeciding(bom, decidingLib("MIT")).getValue("com.example:lib")
+
+        assertThat(lib.licenses).containsExactly(DecidedLicense("MIT", null))
+    }
+
+    @Test
+    fun `applies a decision before a built-in expression, naming one of its alternatives`() {
+        val bom = writeModuleBom("org.locationtech.jts", "jts-core", idEntry("EPL-2.0"), idEntry("BSD-3-Clause"))
+        val decision = LicenseDecision("BSD-3-Clause", "reviewed for this module")
+
+        val lib = resolveDeciding(bom, "org.locationtech.jts:jts-core" to decision)
+            .getValue("org.locationtech.jts:jts-core")
+
+        assertThat(lib.licenses).containsExactly(DecidedLicense("BSD-3-Clause", null))
+        assertThat(lib.declaredExpression).isNull()
+    }
+
+    @Test
+    fun `applies a decision before a built-in license`() {
+        val bom = writeModuleBom("javax.annotation", "javax.annotation-api", idEntry("CDDL-1.0"))
+        val decision = LicenseDecision("CDDL-1.0", "reviewed for this module")
+
+        val lib = resolveDeciding(bom, "javax.annotation:javax.annotation-api" to decision)
+            .getValue("javax.annotation:javax.annotation-api")
+
+        assertThat(lib.licenses).containsExactly(DecidedLicense("CDDL-1.0", null))
+    }
+
+    @Test
+    fun `applies a decision before a declared expression, naming one of its licenses`() {
+        val bom = writeEntriesBom(expressionEntry("MIT OR GPL-3.0-only"))
+
+        val lib = resolveDeciding(bom, decidingLib("GPL-3.0-only")).getValue("com.example:lib")
+
+        assertThat(lib.licenses).containsExactly(DecidedLicense("GPL-3.0-only", null))
+        assertThat(lib.declaredExpression).isNull()
+    }
+
+    @Test
+    fun `applies a license reference decision to a list of several licenses that has no built-in expression`() {
+        val bom = writeEntriesBom(idEntry("MIT"), idEntry("GPL-3.0"))
+
+        // terms of our own replace the whole list, whatever it means
+        val lib = resolveDeciding(bom, decidingLib("LicenseRef-example")).getValue("com.example:lib")
+
+        assertThat(lib.licenses).containsExactly(DecidedLicense("LicenseRef-example", null))
+    }
+
+    @Test
+    fun `fails for a blank license in a decision`() {
+        val bom = writeEntriesBom(idEntry("GPL-3.0"))
+
+        assertThatThrownBy { resolveDeciding(bom, decidingLib(" ")) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining("License decision for 'com.example:lib' names no license")
+    }
+
+    @Test
+    fun `fails for a blank reason in a decision`() {
+        val bom = writeEntriesBom(idEntry("GPL-3.0"))
+        val decision = LicenseDecision("LicenseRef-example", " ")
+
+        assertThatThrownBy { resolveDeciding(bom, "com.example:lib" to decision) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for 'com.example:lib' gives no reason: a decision says why the module may be used " +
+                    "under its license"
+            )
+    }
+
+    @Test
+    fun `fails for a decision and an override of the same module, resolving it no further`() {
+        val bom = writeEntriesBom(idEntry("GPL-3.0"))
+
+        assertThatThrownBy {
+            resolveDeciding(bom, decidingLib("GPL-3.0-only"), overrides = mapOf("com.example:lib" to "MIT"))
+        }.isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "'com.example:lib' has both a license decision and an overridden license: settle it with one of the two"
+            )
+    }
+
+    @Test
+    fun `fails for a decision keyed with a version, naming the form of a module id`() {
+        val bom = writeEntriesBom(idEntry("GPL-3.0"))
+        val decision = LicenseDecision("LicenseRef-example", "reviewed for this module")
+
+        assertThatThrownBy { resolveDeciding(bom, "com.example:lib:1.0.0" to decision) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(
+                "License decision for 'com.example:lib:1.0.0' matches no dependency whose license is checked (a " +
+                    "module id is group:name, without a version)"
+            )
+    }
+
+    @Test
+    fun `fails for a decision naming a license that a declared expression joins to another with AND`() {
+        val bom = writeEntriesBom(expressionEntry("MIT AND GPL-3.0-only"))
+
+        // both licenses apply, so accepting one of them alone would drop the other from the reports and the SBOM
+        assertThatThrownBy { resolveDeciding(bom, decidingLib("GPL-3.0-only")) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(
+                "License decision for 'com.example:lib:1.0.0' names 'GPL-3.0-only', which is not one of the ways its " +
+                    "declared licenses 'MIT AND GPL-3.0-only' allow it to be used"
+            )
+    }
+
+    @Test
+    fun `fails for a decision naming a license that a declared expression offers only together with another`() {
+        val bom = writeEntriesBom(expressionEntry("(MIT OR GPL-3.0-only) AND BSD-3-Clause"))
+
+        // BSD-3-Clause applies whichever alternative is used, so GPL-3.0-only alone would drop it
+        assertThatThrownBy { resolveDeciding(bom, decidingLib("GPL-3.0-only")) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("names 'GPL-3.0-only', which is not one of the ways its declared licenses")
+    }
+
+    @Test
+    fun `fails for a decision naming a license that an enriched BOM only concludes`() {
+        val bom = writeEntriesBom(taggedIdEntry("GPL-3.0-only", "declared"), taggedIdEntry("MIT", "concluded"))
+
+        // what an earlier run or another tool concluded is no license the module declares
+        assertThatThrownBy { resolveDeciding(bom, decidingLib("MIT")) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(
+                "License decision for 'com.example:lib:1.0.0' names 'MIT', which is not one of the ways its " +
+                    "declared licenses 'GPL-3.0-only' allow it to be used"
+            )
+    }
+
+    @Test
+    fun `fails for a decision naming a license that one version of the module does not declare`() {
+        val bom = writeBom(
+            """
+            {
+              "components": [
+                {
+                  "group": "com.example", "name": "lib", "version": "1.0.0",
+                  "licenses": [ { "license": { "id": "GPL-3.0" } } ]
+                },
+                {
+                  "group": "com.example", "name": "lib", "version": "2.0.0",
+                  "licenses": [ { "license": { "id": "MIT" } } ]
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        // a decision covers every version, so each has to declare the license it names
+        assertThatThrownBy { resolveDeciding(bom, decidingLib("GPL-3.0-only")) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining("License decision for 'com.example:lib:2.0.0' names 'GPL-3.0-only'")
+    }
+
+    @Test
+    fun `fails for a decision naming a license that the built-in expression of the module joins to another with AND`() {
+        val bom = writeModuleBom(
+            "net.logstash.logback", "logstash-logback-encoder", idEntry("Apache-2.0"), idEntry("MIT"),
+        )
+        val decision = LicenseDecision("MIT", "reviewed for this module")
+
+        // the built-in expression counts as declared, and says that both licenses apply
+        assertThatThrownBy { resolveDeciding(bom, "net.logstash.logback:logstash-logback-encoder" to decision) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for 'net.logstash.logback:logstash-logback-encoder:1.0.0' names 'MIT', which is " +
+                    "not one of the ways its declared licenses 'Apache-2.0', 'MIT', read as the plugin's built-in " +
+                    "expression 'Apache-2.0 AND MIT', allow it to be used"
+            )
+    }
+
+    @Test
+    fun `fails for a decision naming a license that the module declares only with an exception`() {
+        val bom = writeEntriesBom(expressionEntry("GPL-2.0-only WITH Classpath-exception-2.0"))
+
+        assertThatThrownBy { resolveDeciding(bom, decidingLib("GPL-2.0-only")) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("names 'GPL-2.0-only', which is not one of the ways its declared licenses")
+    }
+
+    @Test
+    fun `fails for a decision naming a license that the module does not declare`() {
+        val bom = writeEntriesBom(idEntry("MIT"))
+
+        // otherwise the setting could invent a license, and an id nobody declares is checked against nothing
+        assertThatThrownBy { resolveDeciding(bom, decidingLib("GPL-3.0-only")) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(
+                "License decision for 'com.example:lib:1.0.0' names 'GPL-3.0-only', which is not one of the ways its " +
+                    "declared licenses 'MIT' allow it to be used: a decision accepts a license the module may be " +
+                    "used under on its own, or names terms of our own as a LicenseRef-"
+            )
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["UNLICENSED", "Proprietary", "Some-License-1.0"])
+    fun `fails for a decision naming an id that is not on the SPDX license list`(license: String) {
+        val bom = writeEntriesBom(idEntry(license))
+
+        // the reports would link a page that does not exist, and the CycloneDX schema takes no such license id
+        assertThatThrownBy { resolveDeciding(bom, decidingLib(license)) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for 'com.example:lib' names '$license', which is not an SPDX license id: name " +
+                    "terms of our own as a LicenseRef-"
+            )
+    }
+
+    @Test
+    fun `fails for a decision naming an SPDX id for a module that declares no license`() {
+        val bom = writeEntriesBom()
+
+        assertThatThrownBy { resolveDeciding(bom, decidingLib("MPL-2.0")) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for 'com.example:lib:1.0.0' names 'MPL-2.0', but the module declares no license: " +
+                    "name an approved license in overriddenLicenses instead, or terms of our own as a LicenseRef-"
+            )
+    }
+
+    @Test
+    fun `fails for a decision naming an SPDX license exception, also one the BOM gives as a license id`() {
+        val bom = writeEntriesBom(idEntry("Classpath-exception-2.0"))
+
+        // the ids CycloneDX takes as a license id include the exception ids, which name no license
+        assertThatThrownBy { resolveDeciding(bom, decidingLib("Classpath-exception-2.0")) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for 'com.example:lib' names 'Classpath-exception-2.0', which is an SPDX license " +
+                    "exception, not a license: a decision names a license, or terms of our own as a LicenseRef-"
+            )
+    }
+
+    @Test
+    fun `fails for a decision of a module nested in one the host provides, saying so`() {
+        val bom = writeBom(
+            """
+            {
+              "components": [
+                {
+                  "group": "com.example", "name": "host-lib", "version": "1.0.0",
+                  "licenses": [ { "license": { "id": "MIT" } } ],
+                  "components": [
+                    {
+                      "group": "com.example", "name": "inner", "version": "1.0.0",
+                      "licenses": [ { "license": { "id": "GPL-3.0" } } ]
+                    }
+                  ]
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        val decision = LicenseDecision("GPL-3.0-only", "reviewed for this module")
+
+        assertThatThrownBy {
+            resolveDeciding(bom, "com.example:inner" to decision, provided = setOf("com.example:host-lib"))
+        }.isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(
+                "License decision for 'com.example:inner' matches no dependency whose license is checked, as the " +
+                    "host provides it (hivemqProvided): remove it"
+            )
+    }
+
+    @Test
+    fun `fails for a decision of a module that is not in the BOM`() {
+        val bom = writeEntriesBom(idEntry("MIT"))
+        val decision = LicenseDecision("LicenseRef-example", "reviewed for this module")
+
+        assertThatThrownBy { resolveDeciding(bom, "com.example:gone" to decision) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for 'com.example:gone' matches no dependency whose license is checked (a module id " +
+                    "is group:name, without a version): remove it, or correct the id"
+            )
+    }
+
+    @Test
+    fun `fails for a decision of a module the host provides, saying so`() {
+        val bom = writeEntriesBom(idEntry("GPL-3.0"))
+
+        assertThatThrownBy {
+            resolveDeciding(bom, decidingLib("GPL-3.0-only"), provided = setOf("com.example:lib"))
+        }.isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for 'com.example:lib' matches no dependency whose license is checked, as the host " +
+                    "provides it (hivemqProvided): remove it"
+            )
+    }
+
+    @Test
+    fun `fails for a decision of an internal own module, saying so`() {
+        val bom = writeModuleBom("com.hivemq", "internal-lib")
+        val decision = LicenseDecision("LicenseRef-example", "reviewed for this module")
+
+        assertThatThrownBy { resolveDeciding(bom, "com.hivemq:internal-lib" to decision) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for 'com.hivemq:internal-lib' matches no dependency whose license is checked, as " +
+                    "it is an internal own module: remove it"
+            )
+    }
+
+    @Test
+    fun `fails for a decision of an own module that is neither listed nor internal, saying so also when provided`() {
+        val bom = writeModuleBom("com.hivemq", "new-lib", idEntry("GPL-3.0"))
+        val decision = LicenseDecision("LicenseRef-example", "reviewed for this module")
+
+        // the failure names the module as unlisted, so the decision says the same, whether the host provides it or not
+        for (provided in listOf(emptySet(), setOf("com.hivemq:new-lib"))) {
+            assertThatThrownBy { resolveDeciding(bom, "com.hivemq:new-lib" to decision, provided = provided) }
+                .describedAs("provided: $provided")
+                .isInstanceOf(IllegalStateException::class.java)
+                .hasMessageContaining("2 license problems found")
+                .hasMessageContaining("Own module 'com.hivemq:new-lib'")
+                .hasMessageContaining(
+                    "License decision for 'com.hivemq:new-lib' matches no dependency whose license is checked, as it " +
+                        "is an own module that is neither listed nor internal: list it in allowedArtifacts if it is " +
+                        "public, otherwise remove the decision"
+                )
+        }
+    }
+
+    @Test
+    fun `fails for a decision on one license of a list of several that has no built-in expression`() {
+        val bom = writeEntriesBom(idEntry("MIT"), idEntry("GPL-3.0"))
+
+        // the list may mean that both apply, as its POM's comments can say, so one of them alone could drop the other
+        assertThatThrownBy { resolveDeciding(bom, decidingLib("GPL-3.0-only")) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for 'com.example:lib:1.0.0' names 'GPL-3.0-only' for its declared licenses 'MIT', " +
+                    "'GPL-3.0', a list of several licenses the plugin has not reviewed: add the list to the plugin's " +
+                    "built-in expressions, or name terms of our own as a LicenseRef-"
+            )
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+        strings = [
+            "MIT OR GPL-3.0-only", "GPL-2.0-only WITH Classpath-exception-2.0", "GPL-2.0-with-classpath-exception",
+            "Apache-2.0+", "GPL-2.0+", "LicenseRef-", "LicenseRef-a_b", "licenseref-example",
+            "DocumentRef-x:LicenseRef-y",
+            "Public Domain", "(MIT)",
+        ]
+    )
+    fun `fails for a decision that does not name one license`(license: String) {
+        val bom = writeEntriesBom(idEntry("GPL-2.0-with-classpath-exception"), idEntry("MIT"))
+
+        assertThatThrownBy { resolveDeciding(bom, decidingLib(license)) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for 'com.example:lib' names '$license', which is not one license: a decision " +
+                    "names an SPDX license id, without an exception or a '+', or LicenseRef- followed by letters, " +
+                    "digits, '.' and '-'"
+            )
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+        strings = [
+            "", "not a url", "example.com/terms", "https:no-host", "ftp://example.com/terms",
+            "https://example.com/\"terms\"", "https://example.com/<terms>",
+        ]
+    )
+    fun `fails for a decision whose URL is not an absolute http or https URL`(url: String) {
+        val bom = writeEntriesBom(idEntry("GPL-3.0"))
+
+        // the reports link it and the SBOM writes it, so it has to lead somewhere
+        assertThatThrownBy { resolveDeciding(bom, decidingLib("LicenseRef-example", url)) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for 'com.example:lib' gives '$url' as its URL, which is not an absolute http or " +
+                    "https URL"
+            )
+    }
+
+    @Test
+    fun `reports every decision problem together with the other license problems`() {
+        val bom = writeBom(
+            """
+            {
+              "components": [
+                { "group": "com.example", "name": "lib", "version": "1.0.0" },
+                { "group": "com.example", "name": "no-license-lib", "version": "1.0.0" }
+              ]
+            }
+            """.trimIndent()
+        )
+        val blank = LicenseDecision("", "")
+
+        assertThatThrownBy { resolveDeciding(bom, "com.example:lib" to blank, "com.example:gone" to blank) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("6 license problems found")
+            .hasMessageContaining("License decision for 'com.example:lib' names no license")
+            .hasMessageContaining("License decision for 'com.example:lib' gives no reason")
+            .hasMessageContaining("License decision for 'com.example:gone' names no license")
+            .hasMessageContaining("License decision for 'com.example:gone' gives no reason")
+            .hasMessageContaining("License decision for 'com.example:gone' matches no dependency")
+            .hasMessageContaining("No license found for 'com.example:no-license-lib:1.0.0'")
+            .hasMessageNotContaining("No license found for 'com.example:lib:1.0.0'")
+    }
+
     // --- failure reporting ---
 
     @Test
@@ -2865,6 +3438,159 @@ class LicenseResolverResolveLicensesTest {
         assertThat(result["react"]!!.coordinates.version).isEqualTo("18.2.0")
         assertThat(result["react"]!!.licenses.single().id).isEqualTo("MIT")
         assertThat(result["lru-cache"]!!.licenses.single().id).isEqualTo("ISC")
+    }
+
+    @Test
+    fun `pnpm applies a decision on the license a package declares`() {
+        val report = writeBom(
+            """
+            {
+              "GPL-3.0": [
+                { "name": "gpl-pkg", "versions": ["1.0.0"], "license": "GPL-3.0" }
+              ],
+              "Proprietary": [
+                { "name": "closed-pkg", "versions": ["2.0.0"], "license": "Proprietary" }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        val result = LicenseResolver.resolveLicenses(
+            report, emptySet(), emptySet(),
+            licenseDecisions = mapOf(
+                "gpl-pkg" to LicenseDecision("GPL-3.0-only", "reviewed for this package"),
+                "closed-pkg" to LicenseDecision("LicenseRef-closed", "bought", "https://example.com/terms"),
+            ),
+        )
+
+        assertThat(result.getValue("gpl-pkg").licenses)
+            .containsExactly(DecidedLicense("GPL-3.0-only", null))
+        assertThat(result.getValue("closed-pkg").licenses)
+            .containsExactly(DecidedLicense("LicenseRef-closed", "https://example.com/terms"))
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["UNLICENSED", "Proprietary"])
+    fun `pnpm fails for a decision naming a license field that is not an SPDX id, declared or not`(license: String) {
+        val report = writeBom(
+            """
+            {
+              "$license": [
+                { "name": "closed-pkg", "versions": ["1.0.0"], "license": "$license" }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        // the field is free text, which a decision may only take up as terms of our own
+        for (packageName in listOf("closed-pkg", "other-pkg")) {
+            assertThatThrownBy {
+                LicenseResolver.resolveLicenses(
+                    report, emptySet(), emptySet(),
+                    licenseDecisions = mapOf(packageName to LicenseDecision(license, "reviewed for this package")),
+                )
+            }.describedAs(packageName).isInstanceOf(IllegalStateException::class.java)
+                .hasMessageContaining(
+                    "License decision for '$packageName' names '$license', which is not an SPDX license id"
+                )
+        }
+    }
+
+    @Test
+    fun `pnpm fails for a decision naming an SPDX id for a package that declares no license`() {
+        val report = writeBom(
+            """
+            {
+              "Unknown": [
+                { "name": "mystery-pkg", "versions": ["2.0.0"], "license": "Unknown" }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        // pnpm writes Unknown when a package declares nothing, so there is no license to accept
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                report, emptySet(), emptySet(),
+                licenseDecisions = mapOf("mystery-pkg" to LicenseDecision("MIT", "reviewed for this package")),
+            )
+        }.isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for 'mystery-pkg:2.0.0' names 'MIT', but the module declares no license"
+            )
+    }
+
+    @Test
+    fun `pnpm fails for a decision naming an SPDX license exception that a package gives as its license`() {
+        val report = writeBom(
+            """
+            {
+              "Classpath-exception-2.0": [
+                { "name": "odd-pkg", "versions": ["1.0.0"], "license": "Classpath-exception-2.0" }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                report, emptySet(), emptySet(),
+                licenseDecisions = mapOf(
+                    "odd-pkg" to LicenseDecision("Classpath-exception-2.0", "reviewed for this package"),
+                ),
+            )
+        }.isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("License decision for 'odd-pkg' names 'Classpath-exception-2.0', which is an SPDX")
+    }
+
+    @Test
+    fun `pnpm fails for a decision of a package that is not in the report`() {
+        val report = writeBom(
+            """
+            {
+              "MIT": [
+                { "name": "react", "versions": ["18.2.0"], "license": "MIT" }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                report, emptySet(), emptySet(),
+                licenseDecisions = mapOf("gone-pkg" to LicenseDecision("LicenseRef-x", "reviewed for this package")),
+            )
+        }.isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(
+                "License decision for 'gone-pkg' matches no dependency whose license is checked (a package goes by " +
+                    "its name, without a version)"
+            )
+    }
+
+    @Test
+    fun `pnpm fails for a decision of an internal own package, saying so`() {
+        val report = writeBom(
+            """
+            {
+              "MIT": [
+                { "name": "@hivemq/ui-library", "versions": ["1.0.0"], "license": "MIT" }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                report, setOf("@hivemq/"), emptySet(),
+                licenseDecisions = mapOf("@hivemq/ui-library" to LicenseDecision("MIT", "reviewed for this package")),
+            )
+        }.isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("1 license problem found")
+            .hasMessageContaining(
+                "License decision for '@hivemq/ui-library' matches no dependency whose license is checked, as it is " +
+                    "an internal own module: remove it"
+            )
     }
 
     @Test

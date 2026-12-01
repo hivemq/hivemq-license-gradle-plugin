@@ -170,6 +170,12 @@ class SbomMergerTest {
     private fun licenseEntry(id: String, acknowledgement: String = "concluded") =
         """{ "license": { "id": "$id", "acknowledgement": "$acknowledgement" } }"""
 
+    /** A `licenses` entry for the license object named [name] with the [url] when given, tagged `concluded`. */
+    private fun decidedEntry(name: String, url: String?): String {
+        val urlField = url?.let { """ "url": "$it",""" }.orEmpty()
+        return """{ "license": { "name": "$name",$urlField "acknowledgement": "concluded" } }"""
+    }
+
     /** A `licenses` entry for the SPDX [expression], tagged `concluded`. */
     private fun expressionEntry(expression: String) =
         """{ "expression": "$expression", "acknowledgement": "concluded" }"""
@@ -734,6 +740,20 @@ class SbomMergerTest {
     }
 
     @Test
+    fun `keeps the concluded licenses that licenseConflicts gives for different decided licenses, with their URL`() {
+        val beta = libraryWithLicenses(decidedEntry("LicenseRef-b", "https://example.com/b"))
+        val merged = merge(
+            part("alpha", components = libraryWithLicenses(decidedEntry("LicenseRef-a", "https://example.com/a"))),
+            part("beta", components = beta),
+            with = product.copy(licenseConflicts = mapOf("org.example:lib" to "LicenseRef-b")),
+        )
+
+        assertThat(merged.root.component("lib")["licenses"]).isEqualTo(mapper.readTree(beta)["licenses"])
+        // the part whose conclusion lost is not compared with the standing one
+        assertThat(merged.warnings).isEmpty()
+    }
+
+    @Test
     fun `keeps the entry of the part that sorts first when a shared library differs in a description`() {
         val merged = merge(
             part("beta", components = library("lib", "aa", description = "from beta")),
@@ -802,6 +822,15 @@ class SbomMergerTest {
 
         assertThat(unknownFirst.component("lib")["scope"].asText()).isEqualTo("unknown")
         assertThat(unknownLast.component("lib")["scope"].asText()).isEqualTo("excluded")
+    }
+
+    @Test
+    fun `keeps the URL of a decided license that every part concludes with the same URL`() {
+        val decided = libraryWithLicenses(decidedEntry("LicenseRef-example", "https://example.com/terms"))
+        val merged = merge(part("alpha", components = decided), part("beta", components = decided))
+
+        assertThat(merged.root.component("lib")["licenses"]).isEqualTo(mapper.readTree(decided)["licenses"])
+        assertThat(merged.warnings).isEmpty()
     }
 
     @Test
@@ -910,6 +939,59 @@ class SbomMergerTest {
 
         // the product states the conclusion one part made, whichever part wins the other fields
         assertThat(merged.component("lib")["licenses"]).isEqualTo(mapper.readTree(beta)["licenses"])
+    }
+
+    @Test
+    fun `warns about a library whose parts conclude the same license with a URL in one and none in the other`() {
+        val alpha = libraryWithLicenses(decidedEntry("LicenseRef-example", null))
+        val beta = libraryWithLicenses(decidedEntry("LicenseRef-example", "https://b.example"))
+
+        val merged = merge(part("alpha", components = alpha), part("beta", components = beta))
+
+        // the parts sort by name, so the product states what the first one concludes, no URL here
+        assertThat(merged.root.component("lib")["licenses"]).isEqualTo(mapper.readTree(alpha)["licenses"])
+        assertThat(merged.warnings).containsExactly(
+            "concludes 'LicenseRef-example' for '${ref("lib")}' with no URL from 'alpha.cdx.json', while " +
+                "'beta.cdx.json' gives the URL https://b.example; give it the same URL in the builds of both parts: " +
+                "the url of the license decision behind it, or none"
+        )
+    }
+
+    @Test
+    fun `warns about a library whose parts conclude the same license with different URLs, keeping the first one`() {
+        val alpha = libraryWithLicenses(decidedEntry("LicenseRef-example", "https://a.example"))
+        val beta = libraryWithLicenses(decidedEntry("LicenseRef-example", "https://b.example"))
+
+        val merged = merge(part("alpha", components = alpha), part("beta", components = beta))
+
+        // the license is the same and only the link to its terms differs, which licenseConflicts does not settle
+        assertThat(merged.root.component("lib")["licenses"]).isEqualTo(mapper.readTree(alpha)["licenses"])
+        assertThat(merged.warnings).containsExactly(
+            "concludes 'LicenseRef-example' for '${ref("lib")}' with the URL https://a.example from " +
+                "'alpha.cdx.json', while 'beta.cdx.json' gives the URL https://b.example; give it the same URL in " +
+                "the builds of both parts: the url of the license decision behind it, or none"
+        )
+    }
+
+    @Test
+    fun `warns about the parts that conclude what licenseConflicts gives with another URL than the standing one`() {
+        val beta = libraryWithLicenses(decidedEntry("LicenseRef-b", "https://b.example"))
+        val gamma = libraryWithLicenses(decidedEntry("LicenseRef-b", "https://c.example"))
+
+        val merged = merge(
+            part("alpha", components = libraryWithLicenses(decidedEntry("LicenseRef-a", "https://a.example"))),
+            part("beta", components = beta),
+            part("gamma", components = gamma),
+            with = product.copy(licenseConflicts = mapOf("org.example:lib" to "LicenseRef-b")),
+        )
+
+        // beta is the first part whose conclusion licenseConflicts gives, so its URL stands
+        assertThat(merged.root.component("lib")["licenses"]).isEqualTo(mapper.readTree(beta)["licenses"])
+        assertThat(merged.warnings).containsExactly(
+            "concludes 'LicenseRef-b' for '${ref("lib")}' with the URL https://b.example from 'beta.cdx.json', while " +
+                "'gamma.cdx.json' gives the URL https://c.example; give it the same URL in the builds of both parts: " +
+                "the url of the license decision behind it, or none"
+        )
     }
 
     @Test
@@ -1286,6 +1368,26 @@ class SbomMergerTest {
             .hasMessage(
                 "licenseConflicts names modules whose parts do not conclude different licenses: " +
                     "'org.example:gone', 'org.example:lib'; remove those entries"
+            )
+    }
+
+    @Test
+    fun `fails on a licenseConflicts entry for a module whose parts differ only in the URL of one license`() {
+        val alpha = libraryWithLicenses(decidedEntry("LicenseRef-example", "https://a.example"))
+        val beta = libraryWithLicenses(decidedEntry("LicenseRef-example", "https://b.example"))
+
+        // the parts conclude the same license, so the entry settles nothing
+        assertThatThrownBy {
+            merge(
+                part("alpha", components = alpha),
+                part("beta", components = beta),
+                with = product.copy(licenseConflicts = mapOf("org.example:lib" to "LicenseRef-example")),
+            )
+        }
+            .isInstanceOf(SbomException::class.java)
+            .hasMessage(
+                "licenseConflicts names modules whose parts do not conclude different licenses: " +
+                    "'org.example:lib'; remove those entries"
             )
     }
 

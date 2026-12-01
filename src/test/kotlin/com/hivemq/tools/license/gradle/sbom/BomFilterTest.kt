@@ -150,6 +150,19 @@ class BomFilterTest {
     }
 
     @Test
+    fun `tells a concluded license from a declared one, which only the declared one is`() {
+        val lib = bom()["components"][0] as ObjectNode
+
+        // what an earlier run or another tool concluded is no license the module declares
+        lib.putArray("licenses").addObject().putObject("license").put("id", "MIT").put("acknowledgement", "concluded")
+        assertThat(BomFilter.declaresLicense(lib)).isFalse()
+        lib.putArray("licenses").addObject().put("expression", "MIT OR ISC").put("acknowledgement", "concluded")
+        assertThat(BomFilter.declaresLicense(lib)).isFalse()
+        lib.putArray("licenses").addObject().putObject("license").put("id", "MIT").put("acknowledgement", "declared")
+        assertThat(BomFilter.declaresLicense(lib)).isTrue()
+    }
+
+    @Test
     fun `tells a declared license from none, an empty list and an empty entry`() {
         val lib = bom()["components"][0] as ObjectNode
 

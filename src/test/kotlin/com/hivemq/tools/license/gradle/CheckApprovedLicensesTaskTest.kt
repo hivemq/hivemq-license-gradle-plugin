@@ -85,6 +85,30 @@ class CheckApprovedLicensesTaskTest {
     }
 
     @Test
+    fun `tells no license decisions when the build declares none`() {
+        setup()
+        writeBom(
+            """
+            {
+              "components": [
+                {
+                  "group": "com.google.guava", "name": "guava", "version": "32.1.3-jre",
+                  "licenses": [ { "license": { "id": "Apache-2.0" } } ]
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        writeBuildFile()
+
+        val result = gradleRunner().build()
+
+        assertThat(result.output)
+            .doesNotContain("license decisions")
+            .contains("All 1 dependencies have approved licenses.")
+    }
+
+    @Test
     fun `succeeds with multiple approved dependencies`() {
         setup()
         writeBom(

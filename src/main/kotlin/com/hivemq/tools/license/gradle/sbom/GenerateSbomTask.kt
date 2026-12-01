@@ -137,10 +137,7 @@ abstract class GenerateSbomTask : LicenseResolvingTask() {
                 root, refsBefore, "something the SBOM leaves out, from a place the plugin does not rewrite"
             )
             // fails on a license problem with the message of checkApprovedLicenses, which is not wrapped below
-            val concluded = resolveLicenses().values.associate { dependency ->
-                // by the version the license was resolved for, which another version of the module may not share
-                dependency.coordinates.toString() to ConcludedLicense.of(dependency)
-            }
+            val concluded = ConcludedLicense.forComponents(resolveLicenses().values, root, identifiedRefs)
             val details = SbomDetails(
                 creatorName = creatorName.get(),
                 creator = creator.get(),
@@ -152,11 +149,11 @@ abstract class GenerateSbomTask : LicenseResolvingTask() {
             )
             val refsBeforeEnrichment = BomFilter.refsIn(root)
             val enriched = SbomEnricher.enrich(root, details)
-            // the enricher replaces some objects whole, such as declared licenses, and their bom-refs go with them
+            // the enricher replaces or removes some objects whole, such as declared licenses, bom-refs included
             requireNoDanglingReferences(
                 enriched, refsBeforeEnrichment,
-                "an object the SBOM replaces, such as a declared license entry of a component concluded as " +
-                    "one expression",
+                "an object the SBOM replaces or removes, such as a declared license entry of a component concluded " +
+                    "as one expression, or a concluded license the BOM already carries",
             )
             SbomNormalizer.normalize(enriched, instant, vcsUrl.orNull)
         } catch (e: SbomException) {

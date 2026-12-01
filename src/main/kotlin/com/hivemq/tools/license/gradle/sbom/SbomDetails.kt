@@ -32,7 +32,9 @@ internal data class SbomDetails(
     val componentFileNames: Map<String, String>,
     /**
      * Our reviewed license, keyed like [componentFileNames], of the one version of each module the license tasks
-     * resolve: the elected licenses, or one expression in place of the declared licenses, see [ConcludedLicense].
+     * resolve, and of every version of a module a license decision covers, except an identified component in a version
+     * they did not resolve: the elected licenses, the one a license decision names, or one expression in place of the
+     * declared licenses, see [ConcludedLicense.forComponents].
      */
     val concludedLicenses: Map<String, ConcludedLicense>,
     /**

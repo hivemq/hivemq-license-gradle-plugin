@@ -43,6 +43,27 @@ interface HivemqLicenseExtension {
     val overriddenLicenses: MapProperty<String, String>
 
     /**
+     * The license each module is used under by the build's decision, by module id `group:name`, for every version of
+     * the module; empty by default, filled by [decide]. A decided module passes `checkApprovedLicenses`, the reports
+     * list the decided license and `generateSbom` writes it as the concluded one (except for an identified component in
+     * a version the reports do not list), whatever the approved list, the built-in licenses and expressions or the
+     * module's declared licenses would give. The license is an SPDX id on the SPDX license list that the module
+     * declares as one way to use it, compared in canonical form, or a `LicenseRef-` for terms of our own; anything
+     * else, a blank reason, a URL that is not an absolute http(s) one, an [overriddenLicenses] entry for the same
+     * module and a decision for a module whose license is not checked fail those tasks.
+     */
+    val licenseDecisions: MapProperty<String, LicenseDecision>
+
+    /** Decides that the module [module] is used under [license] for [reason], see [decide] with a URL. */
+    fun decide(module: String, license: String, reason: String)
+
+    /**
+     * Decides that the module [module], `group:name`, is used under [license] for [reason], with [url] as where its
+     * terms are; adds the decision to [licenseDecisions], replacing an earlier one for the same module.
+     */
+    fun decide(module: String, license: String, reason: String, url: String?)
+
+    /**
      * File name of the SBOM written by `generateSbom`, without the `.cdx.json` suffix; the project name by default. A
      * blank name, or one with `/` or `\`, fails the build.
      */

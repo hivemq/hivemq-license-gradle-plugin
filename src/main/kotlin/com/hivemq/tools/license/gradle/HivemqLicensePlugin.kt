@@ -93,6 +93,7 @@ abstract class HivemqLicensePlugin @Inject constructor(
             usesService(bomTaskOutcomes)
             ignoredGroupPrefixes.set(extension.ignoredGroupPrefixes)
             overriddenLicenses.set(extension.overriddenLicenses)
+            licenseDecisions.set(extension.licenseDecisions)
             providedModules.set(provided)
         }
 

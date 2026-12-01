@@ -53,23 +53,28 @@ which writes `build/license/bom.json` and no XML file. The `cyclonedxDirectBom` 
 
 The `hivemqLicense` extension provides the following properties:
 
-| Property                     | Type                          | Default                             | Required | Description                                                            |
-|------------------------------|-------------------------------|-------------------------------------|----------|------------------------------------------------------------------------|
-| `projectName`                | `Property<String>`            | `project.name`                      | No       | Display name used in license report headers                            |
-| `thirdPartyLicenseDirectory` | `DirectoryProperty`           | -                                   | Yes      | Directory where license report files are generated                     |
-| `ignoredGroupPrefixes`       | `SetProperty<String>`         | `["com.hivemq"]`                    | No       | Group prefixes of the build's own modules, see Own modules below       |
-| `allowedArtifacts`           | `SetProperty<String>`         | HiveMQ's Maven Central libraries    | No       | Own modules listed like third-party ones; `group:name`, `*` wildcard   |
-| `additionalConfigurations`   | `SetProperty<String>`         | `[]`                                | No       | Extra Gradle configurations to include in the CycloneDX BOM            |
-| `overriddenLicenses`         | `MapProperty<String, String>` | `{}`                                | No       | Override license SPDX IDs for specific artifacts                       |
-| `sbomName`                   | `Property<String>`            | `project.name`                      | No       | SBOM file name without `.cdx.json`; blank, `/` or `\` fails the build  |
-| `sbomTimestamp`              | `Property<Instant>`           | see `generateSbom`                  | No       | `metadata.timestamp` of that SBOM                                      |
-| `sbomCreatorName`            | `Property<String>`            | `HiveMQ GmbH`                       | No       | Name of the organisation that creates the SBOM and ships the component |
-| `sbomCreator`                | `Property<String>`            | `security@hivemq.com`               | No       | Email address or http(s) URL of that organisation, or the build fails  |
-| `sbomArtifactFileName`       | `Property<String>`            | `jar` or `shadowJar` file name      | No       | Top-level component's file name; the default needs the `java` plugin   |
-| `sbomIncompleteReasons`      | `ListProperty<String>`        | `[]`                                | No       | Gaps the plugin cannot detect, e.g. a bundled frontend                 |
+| Property                     | Type                                   | Default                             | Required | Description                                                            |
+|------------------------------|----------------------------------------|-------------------------------------|----------|------------------------------------------------------------------------|
+| `projectName`                | `Property<String>`                     | `project.name`                      | No       | Display name used in license report headers                            |
+| `thirdPartyLicenseDirectory` | `DirectoryProperty`                    | -                                   | Yes      | Directory where license report files are generated                     |
+| `ignoredGroupPrefixes`       | `SetProperty<String>`                  | `["com.hivemq"]`                    | No       | Group prefixes of the build's own modules, see Own modules below       |
+| `allowedArtifacts`           | `SetProperty<String>`                  | HiveMQ's Maven Central libraries    | No       | Own modules listed like third-party ones; `group:name`, `*` wildcard   |
+| `additionalConfigurations`   | `SetProperty<String>`                  | `[]`                                | No       | Extra Gradle configurations to include in the CycloneDX BOM            |
+| `overriddenLicenses`         | `MapProperty<String, String>`          | `{}`                                | No       | Override license SPDX IDs for specific artifacts                       |
+| `licenseDecisions`           | `MapProperty<String, LicenseDecision>` | `{}`                                | No       | Licenses decided on per module, see License decisions below            |
+| `sbomName`                   | `Property<String>`                     | `project.name`                      | No       | SBOM file name without `.cdx.json`; blank, `/` or `\` fails the build  |
+| `sbomTimestamp`              | `Property<Instant>`                    | see `generateSbom`                  | No       | `metadata.timestamp` of that SBOM                                      |
+| `sbomCreatorName`            | `Property<String>`                     | `HiveMQ GmbH`                       | No       | Name of the organisation that creates the SBOM and ships the component |
+| `sbomCreator`                | `Property<String>`                     | `security@hivemq.com`               | No       | Email address or http(s) URL of that organisation, or the build fails  |
+| `sbomArtifactFileName`       | `Property<String>`                     | `jar` or `shadowJar` file name      | No       | Top-level component's file name; the default needs the `java` plugin   |
+| `sbomIncompleteReasons`      | `ListProperty<String>`                 | `[]`                                | No       | Gaps the plugin cannot detect, e.g. a bundled frontend                 |
 
 `sbomTimestamp`, `sbomCreatorName` and `sbomCreator` also apply to every `MergeSbomsTask`, see
 [Product-level SBOMs](#product-level-sboms).
+
+`decide(module, license, reason)`, or `decide(module, license, reason, url)`, adds an entry to `licenseDecisions`, on
+the extension as on every license task, so that a build script never constructs a `LicenseDecision` itself, see [License
+decisions](#license-decisions).
 
 ### Own modules
 
@@ -110,6 +115,99 @@ for it. The CycloneDX BOM, `build/license/bom.json`, still lists these modules; 
 `updateThirdPartyLicenses` skip them when they read it, and `generateSbom` keeps the identified ones only: CycloneDX
 cannot drop part of `runtimeClasspath`, which contains them because `implementation` extends `hivemqProvided`.
 
+### License decisions
+
+A module under a license that is not on the approved list, such as a library under a commercial license we hold, passes
+the three tasks once the build has decided on it: `decide` records the license the module is used under and why.
+
+```kotlin
+hivemqLicense {
+    decide(
+        "org.example:gpl-lib",
+        "LicenseRef-example-commercial",
+        "commercial license we hold, contract 2026-17",
+        "https://example.com/terms",
+    )
+}
+```
+
+A decision covers every version of the module, given as `group:name`, and names one license in one of two forms, never
+an expression:
+
+- An SPDX id the module itself declares as one way to use it: a license entry, or an alternative of a declared
+  expression. We accept that license for this module. It is compared in canonical form (see the expression rules under
+  CycloneDX BOM), so `GPL-3.0-only` matches a declared `GPL-3.0`, and written in that form, in the letter case of the
+  SPDX license list. An id that is not on that list, such as `UNLICENSED` or `Proprietary`, which a pnpm report may give
+  as a package's license, fails, as the reports could not link its text and the SBOM schema takes no such id; such terms
+  take a `LicenseRef-`. An id the module does not declare fails, so a decision cannot invent a license, and neither can
+  it drop one: a license that a declared expression joins to another with `AND` applies together with it, so
+  `MIT AND GPL-3.0-only` can only be decided as a `LicenseRef-`, while `(MIT AND BSD-3-Clause) OR GPL-3.0-only` accepts
+  `GPL-3.0-only`, and `MIT AND (Apache-2.0 OR MIT)` accepts `MIT`, which satisfies it on its own. That holds for a list
+  of several licenses too, which the plugin reads as a choice only once it has reviewed it (see Built-in expressions):
+  the decision is checked against the built-in expression that stands for the list, which counts as declared, so
+  `logstash-logback-encoder`, whose `Apache-2.0` and `MIT` apply together, can only be decided as a `LicenseRef-`, and a
+  list without a built-in expression, which may mean that all its licenses apply, takes a `LicenseRef-` until a plugin
+  release reviews it. An id with a `+` fails too, and so does an SPDX license exception id, such as
+  `Classpath-exception-2.0`, also where a BOM or a pnpm report gives it as a license, and one that stands for a license
+  with an exception, such as `GPL-2.0-with-classpath-exception`: a license with an exception is not one license id, so a
+  module whose only declared license is `GPL-2.0-only WITH Classpath-exception-2.0` can only be decided as a
+  `LicenseRef-`.
+- `LicenseRef-` followed by letters, digits, `.` and `-`, for terms of our own such as a commercial license, whatever
+  the module declares.
+
+The URL is optional; one that is given has to be an absolute http(s) URL, since the reports link it and the SBOM writes
+it.
+
+A decision is a reviewed statement about its module, so it wins over everything the plugin would do for the module
+otherwise: its declared licenses, a built-in license and a built-in expression, and, for a decision on a `LicenseRef-`,
+the review a list of several licenses needs (see Built-in expressions). A decided module passes `checkApprovedLicenses`.
+The reports list the decided license by its id in place of the declared licenses, as for an override, with the
+decision's URL, or, without one, for an SPDX id the license's page, from the approved list or the SPDX license list.
+`generateSbom` keeps the declared licenses, tagged `declared`, and adds the decided license as the concluded one, for
+every version of the module the BOM lists, except an identified component in a version the reports do not list (see
+generateSbom). The reason is in neither: each of the three tasks names the decided modules, with the id as the reports
+write it and the reason, in one lifecycle line of the build output instead, each time it runs (a task that is up to date
+or comes from the build cache prints nothing).
+
+The three tasks fail, listing these with the other license problems, on a decision with a blank license or reason, one
+that names neither of the two forms or gives a URL that is not an http(s) one, one for a module that
+`overriddenLicenses` names as well (settle it with one of the two), and one for a module whose license is not checked,
+so that no decision outlives its module. The message says why when the plugin left the module out, because the host
+provides it (`hivemqProvided`) or it is an internal own module (see Own modules), and otherwise how a module id is
+written, `group:name` without a version; for an own module that is neither listed nor internal, which fails on its own
+as well, it says to list the module in `allowedArtifacts` if it is public and to remove the decision otherwise. An
+override for such a module is only checked for naming an approved license.
+
+A module whose POM declares no license at all, or one only by a name CycloneDX maps to no SPDX id, cannot get a decision
+on an SPDX id, since it declares none to accept: it needs an `overriddenLicenses` entry on an approved id, or a decision
+on a `LicenseRef-` for terms of our own. Such a module under a license that is not approved needs a license review
+before it needs a build setting.
+
+Every `GenerateSbomTask` of the project gets the extension's decisions, like `generateSbom` (see A second SBOM of the
+same project), also one the build registers to read another BOM through its own `dependencyLicense`: such a task fails
+on a decision for a module that its BOM does not list, so it calls `licenseDecisions.set(...)` with the decisions its
+BOM needs, an empty map for none. A task the build registers for a pnpm report (see Custom License Tasks) gets neither
+the extension's decisions nor its overrides; it calls `decide` itself, with the package name in place of `group:name`,
+under the same rules, where what a package declares is its `license` field:
+
+```kotlin
+tasks.named<com.hivemq.tools.license.gradle.UpdateThirdPartyLicensesTask>("updateThirdPartyLicensesFrontend") {
+    decide("some-package", "LicenseRef-example", "why it may be used")
+}
+```
+
+#### Where license decisions live
+
+A license decision lives in the `hivemqLicense` block of the build file of each project that has the module among its
+dependencies, next to the other license settings, or in a convention plugin that such a project applies; there are no
+separate decision files. The reports, the SBOM and the build output are generated from it on every build, so a decision
+changes with the build file, in review like any other change, and one whose module goes away fails the build until it is
+removed. For the same reason, a convention plugin that declares a decision fails every project it is applied to that
+does not have the module among its dependencies. That review has one more step for two kinds of change: a license
+decision lets a license through that the approved list does not have, and a changed override or decision changes the
+concluded license of a component that already ships, so both go to the security lead before they merge; the other
+license settings need nothing more.
+
 ### Advanced Example
 
 ```kotlin
@@ -123,6 +221,7 @@ hivemqLicense {
         "org.jline:jline" to "BSD-3-Clause",
         "org.jline:jline-picocli" to "BSD-3-Clause",
     ))
+    decide("org.example:gpl-lib", "LicenseRef-example-commercial", "commercial license, contract 2026-17")
 }
 ```
 
@@ -139,12 +238,13 @@ hivemqLicense {
 
 Reads the CycloneDX BOM and validates that every dependency has a license from the approved list.
 The task fails if any dependency has an unapproved or unknown license, or lists several licenses the plugin has not
-reviewed (see Built-in expressions). One failure names the BOM file that was read, says when known whether this build
-produced it, restored it from the build cache or found it unchanged from an earlier build, and lists every offending
-dependency, so a BOM with several problems is fixed in one round. When the BOM records that a dependency's Maven
-metadata is incomplete (`cdx:maven:package:metadata-unresolved`; for a BOM supplied by hand through `dependencyLicense`,
-one written by CycloneDX Gradle plugin 3.5.0 or later), the entry says so and names the reason, to tell a POM that could
-not be read or completed apart from a POM that declares no license.
+reviewed (see Built-in expressions), unless a license decision covers it (see License decisions). One failure names the
+BOM file that was read, says when known whether this build produced it, restored it from the build cache or found it
+unchanged from an earlier build, and lists every offending dependency, so a BOM with several problems is fixed in one
+round. When the BOM records that a dependency's Maven metadata is incomplete (`cdx:maven:package:metadata-unresolved`;
+for a BOM supplied by hand through `dependencyLicense`, one written by CycloneDX Gradle plugin 3.5.0 or later), the
+entry says so and names the reason, to tell a POM that could not be read or completed apart from a POM that declares no
+license.
 
 ### updateThirdPartyLicenses
 
@@ -249,28 +349,37 @@ requires beyond CycloneDX's defaults:
   names nothing is dropped, or kept with the aggregate `not_specified` when it has a `bom-ref`, which something may
   refer to. `generateSbom` fails when there is a gap to state and the BOM's `compositions` is not an array, or when the
   build reports a gap and the top-level component has no `bom-ref` to state it for.
-- Licenses: the entries CycloneDX wrote from the POM are the declared licenses. A component in a version the reports
-  do not list, or an identified component the reports leave out, keeps only those, tagged `declared`; any other gets
-  what this plugin concludes, tagged `concluded`, in one of two shapes:
-  - One SPDX expression naming every declared license, approved or not, when no override or built-in license covers the
-    component and its declared licenses name more than one license: a declared expression that does, each license with
-    an SPDX id, or a list of several licenses, which the plugin accepts only for a module with a built-in expression and
-    reads as if its POM declared that expression alone (see Built-in expressions). A list of license entries is read as
-    a choice, as the Maven model defines it; only an `AND`, in a declared expression or a built-in one, means that
-    several apply together. The concluded expression is written in canonical form (see the expression rules under
-    CycloneDX BOM), for example `EPL-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0` for `jakarta.annotation-api`, and
-    is the component's only license entry: the declared entries are dropped, with the license URL or text CycloneDX
-    wrote for them, because a CycloneDX 1.6 license list holds either license objects or one expression, and the
-    expression names every declared license anyway. A `bom-ref` on or inside a dropped entry goes with it, and
-    `generateSbom` fails when any value, an annotation's subject included, still equals it, naming where it sits. The
-    reports keep the alternative this plugin elected; the SBOM names every declared license, so that a reader can make
-    their own choice.
+- Licenses: the entries CycloneDX wrote from the POM are the declared licenses. A component in a version the reports do
+  not list keeps only those, tagged `declared`, unless a license decision covers its module: the license tasks check a
+  decision against every version they read, so every version gets it as its concluded license, except an identified
+  component (see below), which gets a conclusion only in a version the reports list, since the reports list one version
+  per module and the license tasks read a provided module only when it is public. A component the plugin concludes
+  nothing for also loses the entries tagged `concluded` that the BOM carries, a concluded expression included, as
+  another tool or an earlier run may have written them, and has no license list when nothing else is left. Here and in
+  the two shapes below, a `bom-ref` on or inside an entry the SBOM drops goes with it, and `generateSbom` fails when any
+  value, an annotation's subject included, still equals it, naming where it sits. Any other component gets what this
+  plugin concludes, tagged `concluded`, in one of two shapes:
+  - One SPDX expression naming every declared license, approved or not, when no override, license decision or built-in
+    license covers the component and its declared licenses name more than one license: a declared expression that does,
+    each license with an SPDX id, or a list of several licenses, which the plugin accepts only for a module with a
+    built-in expression and reads as if its POM declared that expression alone (see Built-in expressions). A list of
+    license entries is read as a choice, as the Maven model defines it; only an `AND`, in a declared expression or a
+    built-in one, means that several apply together. The concluded expression is written in canonical form (see the
+    expression rules under CycloneDX BOM), for example `EPL-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0` for
+    `jakarta.annotation-api`, and is the component's only license entry: the declared entries are dropped, with the
+    license URL or text CycloneDX wrote for them, because a CycloneDX 1.6 license list holds either license objects or
+    one expression, and the expression names every declared license anyway. The reports keep the alternative this
+    plugin elected; the SBOM names every declared license, so that a reader can make their own choice.
   - Otherwise the declared entries stay, tagged `declared`, and one license object tagged `concluded` is added per
     license the reports list; a declared expression is then kept whole as the `name` of its entry, its `bom-ref`
     included, because the list cannot mix it with license objects. That is the case for a component with one license,
-    also one that names it several times, for example once by id and once by a name the plugin maps to the same
-    license, for one that an override or a built-in license covers, and for a declared expression that names a license
-    without an SPDX id, such as `Public Domain OR MIT`.
+    also one that names it several times, for example once by id and once by a name the plugin maps to the same license,
+    for one that an override, a license decision or a built-in license covers, and for a declared expression that names
+    a license without an SPDX id, such as `Public Domain OR MIT`. A decided license is written by `id` for an SPDX id
+    and by `name` for a `LicenseRef-`, which CycloneDX 1.6 does not take as an id, with the decision's URL in both when
+    it has one; the reason of the decision stays out of the SBOM. These objects, elected or decided, replace the entries
+    tagged `concluded` that the BOM already carries, a concluded expression included, as another tool or an earlier run
+    may have written them.
 
 The file names and the completeness follow the configurations the BOM is built from: `runtimeClasspath` and the
 `additionalConfigurations`, which are the only ones `generateDependencyBom` reads; a gap declared in
@@ -279,15 +388,16 @@ The file names and the completeness follow the configurations the BOM is built f
 Known gaps: first-party components (the top-level component and the projects of this build and of included builds) carry
 no license, so a project dependency of a group that is not the build's own fails `generateSbom` like it fails
 `checkApprovedLicenses` unless an override names it (a project of an own group is internal and left out, a public HiveMQ
-one is listed as Apache-2.0, any other public one needs the override); an override or a built-in license gives a single
-license, so a component it covers gets that license alone as concluded, even when the library offers a choice; a
-declared expression that names a license without an SPDX id, such as `Public Domain OR MIT`, gets one concluded object
-per elected license instead of the single SPDX expression BSI TR-03183-2 shows; a module whose BOM lists several
-licenses needs a built-in expression, which takes a plugin release, or an override until then, because CycloneDX drops
-the POM's `<comments>` that may give the list a meaning other than a choice, while a POM list that CycloneDX writes as
-one expression passes as a declared expression, unreviewed (see Built-in expressions); files other than `.jar` and
-`.zip` get a file name but no executable, archive or structured property; and a component whose POM inherits
-`<organization>` and `<scm>` from a parent POM gets no creator, as described above.
+one is listed as Apache-2.0, any other public one needs the override); an override, a license decision or a built-in
+license gives a single license, so a component it covers gets that license alone as concluded, even when the library
+offers a choice; a declared expression that names a license without an SPDX id, such as `Public Domain OR MIT`, gets one
+concluded object per elected license instead of the single SPDX expression BSI TR-03183-2 shows; a module whose BOM
+lists several licenses needs a built-in expression, which takes a plugin release, or an override or a license decision
+on a `LicenseRef-` until then, because CycloneDX drops the POM's `<comments>` that may give the list a meaning other
+than a choice, while a POM list that CycloneDX writes as one expression passes as a declared expression, unreviewed (see
+Built-in expressions); files other than `.jar` and `.zip` get a file name but no executable, archive or structured
+property; and a component whose POM inherits `<organization>` and `<scm>` from a parent POM gets no creator, as
+described above.
 
 Deliberate deviations: the serial number is derived from the content, while CycloneDX recommends a new serial number
 for every generated BOM even when the content is unchanged; and the timestamp is `sbomTimestamp`, by default
@@ -354,13 +464,14 @@ attributes, so Gradle would match their consumers against it instead of handing 
 
 A project that ships its jar under a second file name, for example because an image renames it, needs a second SBOM,
 because BSI TR-03183-2 records one file name per component. The plugin configures every `GenerateSbomTask` of the
-project like `generateSbom`: the license options (`ignoredGroupPrefixes`, `allowedArtifacts`, `overriddenLicenses`),
-`providedModules`, `componentFileNames`, `incompleteReasons` and `declaredIncompleteReasons` as values that a task's
-`add` or `put` extends and its `set(...)` replaces, everything else as a convention that `set(...)` replaces. A second
-task therefore sets only what differs: for the renamed jar, the file name alone; a task for an artifact without the
-bundled content that `sbomIncompleteReasons` declares also calls `declaredIncompleteReasons.set(emptyList())`. A task's
-`add`, `put` or `set(...)` on a value must run after the plugin's own `set`, as it does in a task registered once the
-plugin is applied, like the one below; one that runs earlier is discarded.
+project like `generateSbom`: the license options (`ignoredGroupPrefixes`, `allowedArtifacts`, `overriddenLicenses`,
+`licenseDecisions`), `providedModules`, `componentFileNames`, `incompleteReasons` and `declaredIncompleteReasons` as
+values that a task's `add` or `put` extends and its `set(...)` replaces, everything else as a convention that `set(...)`
+replaces. A second task therefore sets only what differs: for the renamed jar, the file name alone; a task for an
+artifact without the bundled content that `sbomIncompleteReasons` declares also calls
+`declaredIncompleteReasons.set(emptyList())`. A task's `add`, `put` or `set(...)` on a value must run after the plugin's
+own `set`, as it does in a task registered once the plugin is applied, like the one below; one that runs earlier is
+discarded.
 
 ```kotlin
 import com.hivemq.tools.license.gradle.sbom.GenerateSbomTask
@@ -500,8 +611,13 @@ licenseConflicts.put("org.example:other", "EPL-2.0 OR GPL-2.0-only WITH Classpat
 ```
 
 The product then keeps the whole `licenses` list of the part whose conclusion matches. The task fails when no part's
-conclusion matches the entry, and on an entry for a module whose parts conclude no different licenses in this merge,
-so that an entry does not outlive the conflict it settles.
+conclusion matches the entry, and on an entry for a module whose parts conclude no different licenses in this merge, so
+that an entry does not outlive the conflict it settles. Entries that conclude what stands but give a license object
+another URL, a URL in one and none in the other included, as builds that decide one `LicenseRef-` with different URLs
+do, do not fail the task: the product keeps the URL of the first part, by name, whose conclusion stands, and the task
+warns, naming the license and both URLs. The remedy is to give the license the same URL in the builds of the parts: the
+url of the license decision behind it, or none (a prebuilt part at its next release); `licenseConflicts` has no say,
+since the license is the same.
 
 The `compositions` entry of the product is `complete` over its whole graph when every part counts as complete and every
 name in `expectedParts` contributed a file. A part counts as complete when every `compositions` entry of its SBOM that
@@ -637,7 +753,9 @@ tasks.register("updateThirdPartyLicensesFrontend", com.hivemq.tools.license.grad
 ```
 
 Such a task starts with the extension's `allowedArtifacts`, so `add` extends it and `set` replaces it; the packages of
-the own scope are left out unless listed, and never fail the build, whatever license they declare.
+the own scope are left out unless listed, and never fail the build, whatever license they declare. It does not get the
+extension's `overriddenLicenses` and `licenseDecisions`, but sets its own where it needs them, keyed by package name, a
+decision through the task's `decide` (see License decisions).
 
 ## Input Formats
 
@@ -649,7 +767,8 @@ The standard CycloneDX `bom.json` format generated by the CycloneDX Gradle Plugi
 
 A component may declare its licenses as single entries (`{ "license": { "id": "Apache-2.0" } }`) or as an SPDX
 expression (`{ "expression": "(CDDL-1.0 OR GPL-2.0-with-classpath-exception)" }`), which is what the CycloneDX Gradle
-Plugin writes for a POM license that maps to one.
+Plugin writes for a POM license that maps to one. An entry tagged `concluded`, as an SBOM that is already enriched
+carries it, is no license the component declares: the license tasks leave it out, for the approval as for a decision.
 
 Expressions follow these rules:
 
@@ -751,9 +870,9 @@ HiveMQ's public libraries, the default `allowedArtifacts`, are not mapped: a pub
 its POM, which is checked like any other. Only one that a composite build includes as a project, which has no POM to
 read a license from, is listed as Apache-2.0, the license of all of them.
 
-These can be overridden using the `overriddenLicenses` configuration. An override must name an SPDX ID from the
-approved table, matched regardless of case, and every override is checked, whether or not its module turns up in the
-BOM.
+These can be overridden using the `overriddenLicenses` configuration. An override must name an SPDX ID from the approved
+table, matched regardless of case, and every override is checked, whether or not its module turns up in the BOM. A
+license decision wins over them too (see License decisions).
 
 ### Built-in expressions
 
@@ -763,11 +882,12 @@ of `logstash-logback-encoder` says there that its MIT entry covers code copied f
 plugin therefore accepts a module whose BOM lists several licenses only with a built-in expression, the SPDX expression
 the list means as reviewed against the module's POM, and resolves the module as if its POM declared that expression, for
 the reports and the SBOM alike. Any other module that lists several licenses fails the three tasks, naming its list,
-until a plugin release adds it; an override can stand in until then. A list that names one license several times, for
-example once by id and once by a name the plugin maps to the same license, names one license, and a single declared
-expression of a module outside the table needs no built-in expression, as it states its meaning itself. The table speaks
-for lists of several licenses only: a module in it whose version declares a single license resolves as that license,
-like any other module.
+until a plugin release adds it; an override, or a license decision on a `LicenseRef-`, can stand in until then, while a
+license decision on one of the list's SPDX ids needs the built-in expression as well and is checked against it (see
+License decisions). A list that names one license several times, for example once by id and once by a name the plugin
+maps to the same license, names one license, and a single declared expression of a module outside the table needs no
+built-in expression, as it states its meaning itself. The table speaks for lists of several licenses only: a module in
+it whose version declares a single license resolves as that license, like any other module.
 
 For most modules the list declares the expression itself, a choice of its licenses; they are listed in
 `BUILT_IN_EXPRESSIONS` in `LicenseResolver.kt` (the Jakarta, JAX-RS, JAXB and HK2 APIs, Eclipse Collections, Jetty, JNA,
@@ -790,10 +910,10 @@ examples; the other three declare their own, whose comments give each extra lice
 
 A module passes while its list is the recorded one, in any order, or declares one of its expressions itself, for example
 with the GPL license of `rocksdbjni` or `resteasy-tracing-api` given by an SPDX id; any other list or expression naming
-several licenses fails the build, naming both, so the expression gets a review instead of going stale. An override wins
-over a built-in expression, as it does over a built-in license. An entry is matched by the declared list, not by the
-jar, so a version that bundles other code under the same list keeps the entry's expression; jersey-common's names the
-JSR-166 classes that its 2.x and 3.x jars bundle and 4.x ones no longer do.
+several licenses fails the build, naming both, so the expression gets a review instead of going stale. An override or a
+license decision wins over a built-in expression, as over a built-in license. An entry is matched by the declared list,
+not by the jar, so a version that bundles other code under the same list keeps the entry's expression; jersey-common's
+names the JSR-166 classes that its 2.x and 3.x jars bundle and 4.x ones no longer do.
 
 ## How It Works
 
@@ -801,11 +921,11 @@ JSR-166 classes that its 2.x and 3.x jars bundle and 4.x ones no longer do.
    [CycloneDX Gradle Plugin](https://github.com/CycloneDX/cyclonedx-gradle-plugin), without applying that plugin; the
    task writes `build/license/bom.json` from `runtimeClasspath` and the `additionalConfigurations`.
 2. The three tasks, `checkApprovedLicenses`, `updateThirdPartyLicenses` and `generateSbom`, parse the generated BOM and resolve licenses using SPDX IDs, license name patterns, and URL-based matching; the first two also read pnpm JSON.
-   `generateSbom` writes the resolved licenses as the concluded ones; when no override or built-in license covers the
-   component and its declared licenses name more than one license, each with an SPDX form, it writes a single SPDX
-   expression naming every one instead. A module whose BOM lists several licenses fails all three unless the plugin
-   has a built-in expression for it or an override names its license; with a built-in expression it is resolved as if
-   its POM declared that expression alone.
+   `generateSbom` writes the resolved licenses as the concluded ones; when no override, license decision or built-in
+   license covers the component and its declared licenses name more than one license, each with an SPDX form, it writes
+   a single SPDX expression naming every one instead. A module whose BOM lists several licenses fails all three unless
+   the plugin has a built-in expression for it or an override or a license decision on a `LicenseRef-` names its
+   license; with a built-in expression it is resolved as if its POM declared that expression alone.
 3. Own modules, the ones under `ignoredGroupPrefixes`, are listed when `allowedArtifacts` names them and left out
    otherwise; a Maven module that declares a license, or whose metadata is incomplete, fails the build unless listed,
    since internal modules declare none; projects of the build and pnpm packages never fail.

@@ -301,8 +301,9 @@ class GenerateSbomTaskTest {
         assertThat(result.output)
             .contains("Cannot write an SBOM from '")
             .contains(
-                "bom.json': The BOM refers to an object the SBOM replaces, such as a declared license entry of a " +
-                    "component concluded as one expression: /annotations/0/subjects/0 (lic-1)"
+                "bom.json': The BOM refers to an object the SBOM replaces or removes, such as a declared license " +
+                    "entry of a component concluded as one expression, or a concluded license the BOM already " +
+                    "carries: /annotations/0/subjects/0 (lic-1)"
             )
     }
 
@@ -1012,6 +1013,95 @@ class GenerateSbomTaskTest {
     }
 
     @Test
+    fun `withholds a license decision from an identified component, whose declared licenses nothing checked`() {
+        setup()
+        val app = "pkg:maven/org.example/app@1.0"
+        val shipped = "pkg:maven/org.example/lib@2.0?type=jar"
+        val bundle = "pkg:maven/org.example/bundle@1.0?type=jar"
+        val inside = "pkg:maven/org.example/lib@1.0?type=jar"
+        // the shipped version declares the decided license, the one inside the provided bundle another one
+        projectDir.resolve("bom.json").writeText(
+            """
+            {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.6",
+              "version": 1,
+              "metadata": { "component": { "bom-ref": "$app", "name": "app" } },
+              "components": [
+                { "bom-ref": "$shipped", "group": "org.example", "name": "lib", "version": "2.0",
+                  "licenses": [ { "license": { "id": "MIT" } } ] },
+                { "bom-ref": "$bundle", "group": "org.example", "name": "bundle", "version": "1.0", "components": [
+                  { "bom-ref": "$inside", "group": "org.example", "name": "lib", "version": "1.0",
+                    "licenses": [ { "license": { "id": "GPL-3.0-only" } } ] }
+                ] }
+              ],
+              "dependencies": [
+                { "ref": "$app", "dependsOn": [ "$shipped", "$inside" ] },
+                { "ref": "$shipped", "dependsOn": [] },
+                { "ref": "$inside", "dependsOn": [] }
+              ]
+            }
+            """.trimIndent()
+        )
+        // an override next to the decision would fail, and the file name follows the shipped version
+        projectDir.resolve("build.gradle.kts").writeText(
+            projectDir.resolve("build.gradle.kts").readText()
+                .replace("""mapOf("org.example:lib" to "MIT")""", "emptyMap()")
+                .replace(""""org.example:lib:1.0" to "lib-1.0.jar"""", """"org.example:lib:2.0" to "lib-2.0.jar"""")
+        )
+        projectDir.resolve("build.gradle.kts").appendText(
+            "\n" + """
+            tasks.named<GenerateSbomTask>("sbomFromFile") {
+                providedModules.set(setOf("org.example:bundle"))
+            }
+            hivemqLicense { decide("org.example:lib", "MIT", "the license we accept") }
+            """.trimIndent()
+        )
+
+        gradleRunner().build()
+
+        val sbom = ObjectMapper().readTree(projectDir.resolve("build/sbom/app.cdx.json"))
+        assertThat(sbom["components"].map { it["bom-ref"].asText() }).containsExactly(shipped, inside)
+        val licenses = { ref: String -> sbom["components"].first { it["bom-ref"].asText() == ref }["licenses"] }
+        assertThat(licenses(shipped)).isEqualTo(
+            ObjectMapper().readTree(
+                """[ { "license": { "id": "MIT", "acknowledgement": "declared" } }, """ +
+                    """{ "license": { "id": "MIT", "acknowledgement": "concluded" } } ]"""
+            )
+        )
+        // the identified version, which the host provides, keeps what it declares and nothing concluded
+        assertThat(licenses(inside)).isEqualTo(
+            ObjectMapper().readTree("""[ { "license": { "id": "GPL-3.0-only", "acknowledgement": "declared" } } ]""")
+        )
+    }
+
+    @Test
+    fun `writes a license decision as the concluded license of every version of its module`() {
+        setup()
+        val second = """{ "group": "org.example", "name": "lib", "version": "2.0", """ +
+            """"purl": "pkg:maven/org.example/lib@2.0?type=jar", """ +
+            """"licenses": [ { "license": { "id": "Apache-2.0" } } ] },"""
+        projectDir.resolve("bom.json").writeText(
+            projectDir.resolve("bom.json").readText().replace(""""components": [""", """"components": [ $second""")
+        )
+        projectDir.resolve("build.gradle.kts").writeText(
+            projectDir.resolve("build.gradle.kts").readText()
+                .replace("""mapOf("org.example:lib" to "MIT")""", "emptyMap()") + "\n" +
+                """hivemqLicense { decide("org.example:lib", "LicenseRef-example", "commercial license") }"""
+        )
+
+        gradleRunner().build()
+
+        val sbom = ObjectMapper().readTree(projectDir.resolve("build/sbom/app.cdx.json"))
+        val concluded = ObjectMapper()
+            .readTree("""{ "license": { "name": "LicenseRef-example", "acknowledgement": "concluded" } }""")
+        for (version in listOf("1.0", "2.0")) {
+            val lib = sbom["components"].first { it["version"].asText() == version }
+            assertThat(lib["licenses"].last()).describedAs(version).isEqualTo(concluded)
+        }
+    }
+
+    @Test
     fun `writes an SBOM from a BOM without a dependency graph when none of the provided modules is in it`() {
         setup()
         projectDir.resolve("bom.json").writeText(
@@ -1124,6 +1214,26 @@ class GenerateSbomTaskTest {
         assertThat(result.task(":sbomFromFile")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
         val sbom = ObjectMapper().readTree(projectDir.resolve("build/sbom/app.cdx.json"))
         assertThat(sbom["compositions"][0]["aggregate"].asText()).isEqualTo("incomplete")
+    }
+
+    @Test
+    fun `reruns when a license decision changes`() {
+        setup()
+        projectDir.resolve("build.gradle.kts").writeText(
+            projectDir.resolve("build.gradle.kts").readText()
+                .replace("""mapOf("org.example:lib" to "MIT")""", "emptyMap()") + "\n" +
+                """hivemqLicense { decide("org.example:lib", "LicenseRef-example", "first reason") }"""
+        )
+        gradleRunner().build()
+        projectDir.resolve("build.gradle.kts").writeText(
+            projectDir.resolve("build.gradle.kts").readText().replace("first reason", "second reason")
+        )
+
+        val result = gradleRunner().build()
+
+        // the reason changes nothing in the SBOM, but it is an input all the same, which the output then names
+        assertThat(result.task(":sbomFromFile")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
+        assertThat(result.output).contains("org.example:lib under LicenseRef-example (second reason)")
     }
 
     @Test

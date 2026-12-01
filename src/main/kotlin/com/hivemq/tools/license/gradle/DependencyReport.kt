@@ -91,6 +91,10 @@ class DependencyReport {
 
         @param:JsonProperty("expression")
         val expression: String? = null,
+
+        /** The tag of an [expression], `declared` or `concluded`, which an SBOM writes next to it; null without. */
+        @param:JsonProperty("acknowledgement")
+        val acknowledgement: String? = null,
     )
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -103,5 +107,9 @@ class DependencyReport {
 
         @param:JsonProperty("url")
         val url: String? = null,
+
+        /** The tag of this license object, `declared` or `concluded`, which an SBOM writes inside it; null without. */
+        @param:JsonProperty("acknowledgement")
+        val acknowledgement: String? = null,
     )
 }

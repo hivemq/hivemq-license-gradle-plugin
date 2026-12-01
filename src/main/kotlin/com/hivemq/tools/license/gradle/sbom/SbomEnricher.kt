@@ -21,9 +21,8 @@ import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.hivemq.tools.license.gradle.Coordinates
 import com.hivemq.tools.license.gradle.OwnModules
+import com.hivemq.tools.license.gradle.isWebUrl
 import java.math.BigInteger
-import java.net.URI
-import java.net.URISyntaxException
 
 /**
  * Adds what BSI TR-03183-2 requires and CycloneDX does not write: the SBOM's creator, each component's file, file kind,
@@ -48,8 +47,6 @@ internal object SbomEnricher {
     // a local part and a domain, each made of labels separated by single dots, the domain of at least two, so that no
     // empty label passes
     private val emailAddress = Regex("""^$LOCAL_LABEL(?:\.$LOCAL_LABEL)*@$DOMAIN_LABEL(?:\.$DOMAIN_LABEL)+$""")
-
-    private val webSchemes = setOf("http", "https")
 
     // major and minor, and a patch like the 1.6.1 that the schema gives as an example
     private val specVersion = Regex("""(\d+)\.(\d+)(?:\.\d+)?""")
@@ -149,13 +146,6 @@ internal object SbomEnricher {
     // the address in an email or mailto creator, else null; the check and the manufacturer share this one rule, so
     // that what passes as an address is also written as one
     private fun emailAddressOf(creator: String): String? = creator.replace(mailto, "").takeIf(emailAddress::matches)
-
-    private fun isWebUrl(value: String) = try {
-        // a host too, because https:foo is a valid URI without one
-        URI(value).let { it.scheme?.lowercase() in webSchemes && it.host != null }
-    } catch (_: URISyntaxException) {
-        false
-    }
 
     /** The major and minor number of [version], such as 1.6 or 1.6.1; null when it is not such a version. */
     internal fun majorMinor(version: String): Pair<BigInteger, BigInteger>? =
@@ -259,20 +249,30 @@ internal object SbomEnricher {
             ?.get("url")?.takeIf { it.isTextual }?.asText()
 
     /**
-     * Writes [concluded], our reviewed license, into the component: elected licenses next to the declared entries, see
-     * [addElected], an expression in their place, see [concludeExpression]. Without [concluded] the declared entries
-     * are only tagged.
+     * Writes [concluded], our reviewed license, into the component: elected licenses or a decided one next to the
+     * declared entries, see [addElected] and [addDecided], an expression in their place, see [concludeExpression].
+     * Without [concluded] the declared entries are tagged, and the entries tagged `concluded` that the BOM carries go,
+     * see [removeConcluded]: they are not what this build concludes. A list left empty goes with them.
      */
     private fun acknowledgeLicenses(component: ObjectNode, concluded: ConcludedLicense?) {
+        val licenses = component.get("licenses") as? ArrayNode
         when (concluded) {
             is ConcludedLicense.Expression -> concludeExpression(component, concluded.text)
             is ConcludedLicense.Elected -> {
-                val licenses = component.get("licenses") as? ArrayNode
                 licenses?.let(::nameExpressions)
                 tagDeclared(licenses)
                 addElected(component, licenses, concluded.ids)
             }
-            null -> tagDeclared(component.get("licenses") as? ArrayNode)
+            is ConcludedLicense.Decided -> {
+                licenses?.let(::nameExpressions)
+                tagDeclared(licenses)
+                addDecided(component, licenses, concluded)
+            }
+            null -> licenses?.let { list ->
+                tagDeclared(list)
+                removeConcluded(list)
+                if (list.isEmpty) component.remove("licenses")
+            }
         }
     }
 
@@ -286,24 +286,64 @@ internal object SbomEnricher {
     }
 
     /**
-     * Adds each of [ids] as a `concluded` license object unless it is there already. A declared expression has become a
-     * license name before, see [nameExpressions], since next to separate ids it would read as both licenses instead of
-     * either.
+     * Makes each of [ids] a `concluded` license object, in place of those the BOM concludes already (see
+     * [concludedList]). A declared expression has become a license name before, see [nameExpressions], since next to
+     * separate ids it would read as both licenses instead of either.
      */
     private fun addElected(component: ObjectNode, licenses: ArrayNode?, ids: List<String>) {
-        // only an expression that is not text is left, and license objects cannot join it in the list
-        if (licenses != null && licenses.any { it.has("expression") }) return
-        val list = component.arrayOrNew("licenses") ?: return
+        val list = concludedList(component, licenses) ?: return
         for (id in ids) {
             // an SPDX id has no space, so a value like "Public Domain" can only be a name, and CycloneDX accepts
             // nothing but SPDX ids as `id`
-            val key = if (' ' in id) "name" else "id"
-            val present = list.any { entry ->
-                val license = entry.get("license")
-                license?.get(key)?.asText() == id && license.get("acknowledgement")?.asText() == "concluded"
-            }
-            if (!present) list.addObject().putObject("license").put(key, id).put("acknowledgement", "concluded")
+            addConcluded(list, if (' ' in id) "name" else "id", id)
         }
+    }
+
+    /**
+     * Makes the license a decision names the one `concluded` license object, in place of those the BOM concludes
+     * already (see [concludedList]), with the decision's URL when it has one: an SPDX id by `id`, a `LicenseRef-` by
+     * `name`. A declared expression has become a license name before, as for [addElected].
+     */
+    private fun addDecided(component: ObjectNode, licenses: ArrayNode?, decided: ConcludedLicense.Decided) {
+        val list = concludedList(component, licenses) ?: return
+        // CycloneDX accepts nothing but SPDX ids as `id`, so terms of our own go by name
+        addConcluded(list, if (decided.reference) "name" else "id", decided.license, decided.url)
+    }
+
+    /**
+     * The license list to add `concluded` license objects to, without the `concluded` license objects it holds: a BOM
+     * another tool or an earlier run enriched may conclude another license or URL, which what the plugin concludes now
+     * replaces, while the declared entries stay. Null when [licenses] still holds an expression that is not text, which
+     * [nameExpressions] leaves alone and license objects cannot join in the list.
+     */
+    private fun concludedList(component: ObjectNode, licenses: ArrayNode?): ArrayNode? {
+        if (licenses != null && licenses.any { it.has("expression") }) return null
+        val list = component.arrayOrNew("licenses") ?: return null
+        removeConcluded(list)
+        return list
+    }
+
+    /**
+     * Removes the entries of [licenses] tagged `concluded`, license objects and expressions alike, which another tool
+     * or an earlier run may have written.
+     */
+    private fun removeConcluded(licenses: ArrayNode) {
+        licenses.removeIf(BomFilter::isConcluded)
+    }
+
+    /**
+     * Adds a license object with [value] as its [key], `id` or `name`, the [url] when given and the tag `concluded`
+     * to [list], unless a `concluded` one with that [key] and [value] is there already.
+     */
+    private fun addConcluded(list: ArrayNode, key: String, value: String, url: String? = null) {
+        val present = list.any { entry ->
+            val license = entry.get("license")
+            license?.get(key)?.asText() == value && license.get("acknowledgement")?.asText() == "concluded"
+        }
+        if (present) return
+        val license = list.addObject().putObject("license").put(key, value)
+        url?.let { license.put("url", it) }
+        license.put("acknowledgement", "concluded")
     }
 
     /**

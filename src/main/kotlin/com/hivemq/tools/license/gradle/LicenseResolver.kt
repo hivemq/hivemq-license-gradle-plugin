@@ -19,19 +19,21 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.hivemq.tools.license.gradle.sbom.BomFilter
+import org.cyclonedx.Version
 import java.io.File
 import java.util.*
 
 /**
- * A dependency and the licenses it is used under, every one of which applies. [declaredExpression] is one SPDX
- * expression in canonical form naming every way the dependency's declared licenses allow it to be used, when they name
- * more than one license; null for a pnpm package, for a single license, for a license not taken from the declared
- * entries (an override, a built-in license, a project module) and for a declared expression that names a license
- * without an SPDX form; a built-in expression counts as declared.
+ * A dependency and the licenses it is used under, every one of which applies: approved ones, or the one license a
+ * [LicenseDecision] names. [declaredExpression] is one SPDX expression in canonical form naming every way the
+ * dependency's declared licenses allow it to be used, when they name more than one license; null for a pnpm package,
+ * for a single license, for a license not taken from the declared entries (an override, a decision, a built-in license,
+ * a project module) and for a declared expression that names a license without an SPDX form; a built-in expression
+ * counts as declared.
  */
 data class ResolvedDependency(
     val coordinates: Coordinates,
-    val licenses: List<KnownLicense>,
+    val licenses: List<ResolvedLicense>,
     val declaredExpression: String? = null,
 ) {
     init {
@@ -256,7 +258,8 @@ object LicenseResolver {
      * The licenses of the components in [dependencyLicenseFile], or a failure that lists every license problem found;
      * a CycloneDX BOM older than 1.3 fails at once, as it cannot carry [METADATA_UNRESOLVED_PROPERTY]. Before the
      * licenses are read, the BOM is filtered ([BomFilter]): the internal own modules go, the modules in
-     * [providedModules] go unless public, and an unlisted own module that may be public is a problem.
+     * [providedModules] go unless public, and an unlisted own module that may be public is a problem. A module with
+     * one of the [licenseDecisions] is resolved to the license it names, before anything else is tried.
      */
     fun resolveLicenses(
         dependencyLicenseFile: File,
@@ -265,6 +268,7 @@ object LicenseResolver {
         overriddenLicenses: Map<String, String> = emptyMap(),
         providedModules: Set<String> = emptySet(),
         dependencyLicenseOrigin: () -> String? = { null },
+        licenseDecisions: Map<String, LicenseDecision> = emptyMap(),
     ): TreeMap<String, ResolvedDependency> {
         val objectMapper = ObjectMapper()
         val tree = objectMapper.readTree(dependencyLicenseFile)
@@ -275,10 +279,13 @@ object LicenseResolver {
         val problems = invalidOverrides.map { (moduleId, spdxId) ->
             "Overridden license '$spdxId' for '$moduleId' is not a known SPDX license ID"
         }.toMutableList()
+        // so is a decision that cannot be applied
+        val setAside = invalidOverrides.keys + checkDecisions(licenseDecisions, overriddenLicenses, problems)
+        val decisions = Decisions(licenseDecisions, setAside, problems)
         // a CycloneDX BOM may leave out an empty components array; a pnpm report, keyed by license name, has neither
         val root = tree as? ObjectNode
         if (root == null || (root.get("bomFormat")?.textValue() != "CycloneDX" && !root.has("components"))) {
-            return resolvePnpmLicenses(source, tree, own, overriddenLicenses, invalidOverrides.keys, problems)
+            return resolvePnpmLicenses(source, tree, own, overriddenLicenses, decisions, problems)
         }
         val specVersion = root.get("specVersion")?.takeIf { it.isTextual }?.asText()
         val minor = specVersion?.let { SPEC_VERSION_1.matchEntire(it)?.groupValues?.get(1)?.toIntOrNull() }
@@ -305,6 +312,17 @@ object LicenseResolver {
         for ((coordinates, unresolved) in unlisted.values) {
             problems += own.describeUnlisted(coordinates, unresolved)
         }
+        // what the filter below leaves out, so that a decision for such a module can say why it matches nothing; an
+        // unlisted module first, as the failure reports it next to the decision, also when the host provides it
+        if (licenseDecisions.isNotEmpty()) {
+            decisions.leftOut(unlisted.keys, UNLISTED_REASON)
+            decisions.leftOut(BomFilter.modulesOfKind(root, own, OwnModules.Kind.INTERNAL), INTERNAL_REASON)
+            val isProvided = { component: ObjectNode -> BomFilter.moduleIdOf(component) in providedModules }
+            // the provided modules that are not public, and everything nested in any provided one
+            val hidden = BomFilter.components(root).filter(isProvided).map(BomFilter::moduleIdOf)
+                .filterNot(own::isPublic) + BomFilter.nestedIn(root, isProvided).map(BomFilter::moduleIdOf)
+            decisions.leftOut(hidden, PROVIDED_REASON)
+        }
         // the same filter as the SBOM's, but the provided components that stay are the public ones, listed with nothing
         // nested in them, as none of that ships
         val publicProvided = BomFilter.keepShipped(root, own, providedModules) { _, _ ->
@@ -319,24 +337,28 @@ object LicenseResolver {
         fun resolveOne(component: DependencyReport.Component) {
             val group = component.group ?: return
             val coordinates = Coordinates(group, component.name, component.version)
-            if (coordinates.moduleId in invalidOverrides) return
+            val listed = component.licenses.orEmpty().filterNot { offersNothing(it) || isConcluded(it) }
+            val written = listed.map(::describeChoice)
+            // the build's reviewed statement about the module, so it wins over everything below; checked against the
+            // built-in expression that stands for the list, as that counts as declared
+            val declaredLicenses = {
+                val options = listed.mapNotNull { licenseOption(it, coordinates) }
+                when (val builtIn = builtInFor(coordinates.moduleId, written, options)) {
+                    null -> DeclaredLicenses(listed.map(::declaredNode), unreviewed = isList(options))
+                    else -> DeclaredLicenses(listOf(SpdxExpression(builtIn.expression).tree), builtIn.expression)
+                }
+            }
+            val note = { describeUnresolvedMetadata(component) }
+            if (decisions.settle(coordinates, declaredLicenses, written, entries, note)) return
             val resolvedLicense = resolveOverriddenOrBuiltIn(coordinates.moduleId, overriddenLicenses)
             if (resolvedLicense != null) {
                 entries[coordinates.moduleId] = ResolvedDependency(coordinates, listOf(resolvedLicense))
                 return
             }
-            // an entry that offers nothing is no part of the list
-            val listed = component.licenses.orEmpty().filterNot(::offersNothing)
-            // every entry is one way the component may be used
+            // every entry is one way the component may be used; one that offers nothing is no part of the list
             val declaredOptions = listed.mapNotNull { licenseOption(it, coordinates) }
-            val written = listed.map(::describeChoice)
-            // the table covers lists of several licenses; one license, or none, resolves as for any other module
-            val builtIns = if (namesSeveralLicenses(declaredOptions)) {
-                BUILT_IN_EXPRESSIONS[coordinates.moduleId].orEmpty()
-            } else {
-                emptyList()
-            }
-            val builtIn = builtIns.firstOrNull { it.covers(written, declaredOptions) }
+            val builtIns = builtInsOf(coordinates.moduleId, declaredOptions)
+            val builtIn = builtInFor(coordinates.moduleId, written, declaredOptions)
             if (builtIns.isNotEmpty() && builtIn == null) {
                 problems += "Declared licenses of '$coordinates'${describeUnresolvedMetadata(component)} are " +
                     "${quote(written)}, but ${describeBuiltIns(builtIns)}: $LIST_REMEDY"
@@ -352,7 +374,8 @@ object LicenseResolver {
                     entries[coordinates.moduleId] = ResolvedDependency(coordinates, listOf(KnownLicense.APACHE_2_0))
                     return
                 }
-                problems += "No license found for '$coordinates'" + describeUnresolvedMetadata(component)
+                problems += "No license found for '$coordinates'" + describeUnresolvedMetadata(component) +
+                    describeOnlyConcluded(component)
                 return
             }
             val chosenLicenses = chooseOption(options.map { it.licenses })
@@ -362,7 +385,7 @@ object LicenseResolver {
                 return
             }
             // a list of several licenses passes only as reviewed, as its POM may say in a comment that they all apply
-            if (builtIn == null && options.distinctBy(::licenseKey).size > 1) {
+            if (builtIn == null && isList(options)) {
                 problems += "Declared licenses of '$coordinates'${describeUnresolvedMetadata(component)} are " +
                     "${quote(written)}, a list the plugin reads as a choice but has no built-in expression for: " +
                     LIST_REMEDY
@@ -380,6 +403,7 @@ object LicenseResolver {
         }
         resolve(bom.components)
         resolve(bom.metadata?.component?.components.orEmpty())
+        problems += decisions.describeUnused("a module id is group:name, without a version")
         failOnProblems(source, problems)
         return entries
     }
@@ -398,6 +422,25 @@ object LicenseResolver {
      */
     private fun declaredLicense(entry: DependencyReport.LicenseEntry): SpdxExpression.Node? =
         entry.id?.let { SpdxExpression.Node.Leaf(it) }
+
+    /**
+     * Whether a license entry is tagged `concluded`, as an SBOM that an earlier run or another tool enriched carries
+     * it: a conclusion, not something the component declares, so it takes no part in approval or in a decision.
+     */
+    private fun isConcluded(choice: DependencyReport.LicenseChoice): Boolean =
+        // a license object carries the tag inside, an expression next to its text, as BomFilter.isConcluded reads it
+        (if (choice.license != null) choice.license.acknowledgement else choice.acknowledgement) == "concluded"
+
+    /**
+     * What a message about a [component] that declares no license adds when the BOM concludes licenses for it, as the
+     * SBOM of `generateSbom` read back does for a component concluded as one expression; empty when it concludes none.
+     */
+    private fun describeOnlyConcluded(component: DependencyReport.Component): String {
+        val concluded = component.licenses.orEmpty().filter { isConcluded(it) && !offersNothing(it) }
+        if (concluded.isEmpty()) return ""
+        return " (the BOM only concludes ${quote(concluded.map(::describeChoice))}, which the license tasks do not " +
+            "read as declared)"
+    }
 
     /** Whether a license entry offers nothing: no expression and no license id, name or URL that is not blank. */
     private fun offersNothing(choice: DependencyReport.LicenseChoice): Boolean = choice.expression.isNullOrBlank() &&
@@ -446,6 +489,26 @@ object LicenseResolver {
         }
 
     /**
+     * The built-in expressions of [moduleId] when the entries of its license list, which allow the [options], name
+     * several licenses; the table covers such lists only, so one license, or none, resolves as for any other module.
+     */
+    private fun builtInsOf(moduleId: String, options: List<LicenseOption>): List<BuiltInExpression> =
+        if (namesSeveralLicenses(options)) BUILT_IN_EXPRESSIONS[moduleId].orEmpty() else emptyList()
+
+    /**
+     * The built-in expression of [moduleId] that stands for its license list [written], whose entries allow the
+     * [options], see [builtInsOf] and [covers]; null when none does.
+     */
+    private fun builtInFor(moduleId: String, written: List<String>, options: List<LicenseOption>): BuiltInExpression? =
+        builtInsOf(moduleId, options).firstOrNull { it.covers(written, options) }
+
+    /**
+     * Whether the entries of a license list, which allow the [options], are a list of several licenses, which the
+     * plugin reads as a choice only once it has reviewed it, as a POM's comments may say that all of them apply.
+     */
+    private fun isList(options: List<LicenseOption>): Boolean = options.distinctBy(::licenseKey).size > 1
+
+    /**
      * Whether this built-in expression stands in for a list [written] as CycloneDX wrote it, whose entries allow the
      * [options]: the entries it was written for in any order, or entries that, read as a choice, declare the expression
      * themselves, as SPDX ids or as one expression.
@@ -472,6 +535,20 @@ object LicenseResolver {
     private fun expressionOption(expression: String): LicenseOption = SpdxExpression(expression).let { parsed ->
         val result = parsed.evaluate()
         LicenseOption(result.licenses, result.describe(expression), parsed.tree)
+    }
+
+    /**
+     * What a license entry declares as a syntax tree: its id, or its expression; null for an entry given by a name or
+     * URL only, and for an expression that is malformed or too complex to evaluate.
+     */
+    private fun declaredNode(choice: DependencyReport.LicenseChoice): SpdxExpression.Node? {
+        val license = choice.license
+        val expression = choice.expression
+        return when {
+            license != null -> declaredLicense(license)
+            expression != null -> SpdxExpression(expression).tree
+            else -> null
+        }
     }
 
     /** A license entry as CycloneDX wrote it: its expression, else the first of its id, name and URL. */
@@ -511,7 +588,7 @@ object LicenseResolver {
         tree: JsonNode,
         own: OwnModules,
         overriddenLicenses: Map<String, String>,
-        invalidOverrides: Set<String>,
+        decisions: Decisions,
         problems: MutableList<String>,
     ): TreeMap<String, ResolvedDependency> {
         val entries = TreeMap<String, ResolvedDependency>()
@@ -523,8 +600,14 @@ object LicenseResolver {
                 val coordinates = Coordinates("", name, version)
                 // an own package is hidden unless listed, whatever it declares: internal frontend packages carry
                 // licenses, so a license tells nothing about being public here
-                if (own.classify(coordinates) == OwnModules.Kind.INTERNAL) continue
-                if (coordinates.moduleId in invalidOverrides) continue
+                if (own.classify(coordinates) == OwnModules.Kind.INTERNAL) {
+                    decisions.leftOut(listOf(coordinates.moduleId), INTERNAL_REASON)
+                    continue
+                }
+                // pnpm writes Unknown for a package that declares no license
+                val declared = listOfNotNull(spdxId?.takeIf { it != "Unknown" })
+                val trees = { DeclaredLicenses(declared.map { SpdxExpression(it).tree }) }
+                if (decisions.settle(coordinates, trees, declared, entries)) continue
                 val resolvedLicense = resolveOverriddenOrBuiltIn(coordinates.moduleId, overriddenLicenses)
                 if (resolvedLicense != null) {
                     entries[coordinates.moduleId] = ResolvedDependency(coordinates, listOf(resolvedLicense))
@@ -542,8 +625,261 @@ object LicenseResolver {
                 entries[coordinates.moduleId] = ResolvedDependency(coordinates, result.licenses)
             }
         }
+        problems += decisions.describeUnused("a package goes by its name, without a version")
         failOnProblems(source, problems)
         return entries
+    }
+
+    // why an unused decision matches nothing when the filter left its module out, and what to do about it
+    private const val INTERNAL_REASON = "as it is an internal own module: remove it"
+    private const val PROVIDED_REASON = "as the host provides it (hivemqProvided): remove it"
+    private const val UNLISTED_REASON = "as it is an own module that is neither listed nor internal: list it in " +
+        "allowedArtifacts if it is public, otherwise remove the decision"
+
+    // a LicenseRef- for terms of our own, with the prefix in the letter case SPDX writes it and an SPDX idstring
+    private val DECIDED_REFERENCE = Regex("""${Regex.escape(DecidedLicense.REFERENCE_PREFIX)}[A-Za-z0-9.-]+""")
+
+    // an SPDX license id as a decision may name it: an idstring, without the "+" of later versions
+    private val DECIDED_ID = Regex("""[A-Za-z0-9.-]+""")
+
+    /** The `spdx.schema.json` that CycloneDX ships, read each time, so that no caller keeps the whole tree. */
+    internal fun readSpdxSchema(): JsonNode {
+        val schema = checkNotNull(Version::class.java.getResourceAsStream("/spdx.schema.json")) {
+            "The SPDX license list of CycloneDX, spdx.schema.json, is not on the classpath"
+        }
+        return schema.use { ObjectMapper().readTree(it) }
+    }
+
+    /**
+     * The ids CycloneDX takes as a `license.id`, by their lower case, each in its own letter case: the enum of the
+     * schema [readSpdxSchema] reads, with the license and the exception ids of the SPDX lists alike, which
+     * [SPDX_EXCEPTIONS] tells apart. Read once, when a decision on an SPDX id first needs it; a schema without ids
+     * fails, so that a broken jar does not reject every decision as naming no SPDX id.
+     */
+    internal val SPDX_LICENSE_LIST: Map<String, String> by lazy {
+        val ids = checkNotNull(readSpdxSchema().get("enum")) { "spdx.schema.json has no enum" }
+        ids.associate { it.asText().lowercase() to it.asText() }.also {
+            check(it.isNotEmpty()) { "spdx.schema.json lists no SPDX id" }
+        }
+    }
+
+    /**
+     * The ids of the SPDX license exceptions, by their lower case, from a copy of the SPDX exception list among the
+     * plugin's resources: [SPDX_LICENSE_LIST] holds them too, while a decision names a license. Read once, when a
+     * decision on an SPDX id first needs it.
+     */
+    internal val SPDX_EXCEPTIONS: Set<String> by lazy {
+        val list = checkNotNull(LicenseResolver::class.java.getResourceAsStream("spdx-exceptions.txt")) {
+            "The SPDX exception list of the plugin, spdx-exceptions.txt, is not on the classpath"
+        }
+        list.bufferedReader().use { it.readLines() }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .mapTo(hashSetOf()) { it.lowercase() }
+            .also { check(it.isNotEmpty()) { "spdx-exceptions.txt lists no SPDX id" } }
+    }
+
+    // what a decision has to name, for a message about one that names something else
+    private const val DECISION_FORM =
+        "a decision names an SPDX license id, without an exception or a '+', or LicenseRef- followed by letters, " +
+            "digits, '.' and '-'"
+
+    /**
+     * Checks what shows without reading a module: a [licenseDecisions] entry with a blank license or reason, a license
+     * that is not one license (see [decidedId]) or not on the SPDX license list, a URL that is not an absolute http(s)
+     * one, which the reports link and the SBOM writes, or a module that [overriddenLicenses] names too. Adds the
+     * problems found and returns the modules they concern, which are resolved no further.
+     */
+    private fun checkDecisions(
+        licenseDecisions: Map<String, LicenseDecision>,
+        overriddenLicenses: Map<String, String>,
+        problems: MutableList<String>,
+    ): Set<String> {
+        val setAside = mutableSetOf<String>()
+        for ((moduleId, decision) in licenseDecisions) {
+            val found = buildList {
+                val license = decision.license
+                when {
+                    license.isBlank() -> add("License decision for '$moduleId' names no license")
+                    DECIDED_REFERENCE.matches(license) -> Unit
+                    decidedId(license) == null -> add(
+                        "License decision for '$moduleId' names '$license', which is not one license: $DECISION_FORM"
+                    )
+                    isException(license) -> add(
+                        "License decision for '$moduleId' names '$license', which is an SPDX license exception, not " +
+                            "a license: a decision names a license, or terms of our own as a LicenseRef-"
+                    )
+                    // else the reports would link a page that does not exist, the SBOM an id its schema rejects
+                    listedId(license) == null -> add(
+                        "License decision for '$moduleId' names '$license', which is not an SPDX license id: name " +
+                            "terms of our own as a LicenseRef-"
+                    )
+                }
+                val url = decision.url
+                if (url != null && !isWebUrl(url)) {
+                    add(
+                        "License decision for '$moduleId' gives '$url' as its URL, which is not an absolute http or " +
+                            "https URL"
+                    )
+                }
+                if (decision.reason.isBlank()) {
+                    add(
+                        "License decision for '$moduleId' gives no reason: a decision says why the module may be " +
+                            "used under its license"
+                    )
+                }
+                if (moduleId in overriddenLicenses) {
+                    add(
+                        "'$moduleId' has both a license decision and an overridden license: settle it with one of " +
+                            "the two"
+                    )
+                }
+            }
+            problems += found
+            if (found.isNotEmpty()) setAside += moduleId
+        }
+        return setAside
+    }
+
+    /**
+     * The canonical form of [license] when it is one SPDX license id: a deprecated id takes the one SPDX replaces it
+     * with, and one that stands for a license with an exception, such as `GPL-2.0-with-classpath-exception`, is not one
+     * license. Null otherwise.
+     */
+    private fun decidedId(license: String): SpdxExpression.Node.Leaf? {
+        if (!DECIDED_ID.matches(license) || SpdxExpression.REFERENCE_PREFIX.containsMatchIn(license)) return null
+        val canonical = SpdxExpression.Node.Leaf(license).canonical() as? SpdxExpression.Node.Leaf ?: return null
+        return canonical.takeIf { it.exception == null }
+    }
+
+    /** Whether the SPDX id [license], which a decision names, is a license exception, see [SPDX_EXCEPTIONS]. */
+    private fun isException(license: String): Boolean =
+        decidedId(license)?.let { it.id.lowercase() in SPDX_EXCEPTIONS } == true
+
+    /**
+     * The SPDX id [license], which a decision names, in canonical form and in the letter case of the SPDX license
+     * list; null when it is not one license id, see [decidedId], or not on that list.
+     */
+    private fun listedId(license: String): String? = decidedId(license)?.let { SPDX_LICENSE_LIST[it.id.lowercase()] }
+
+    /**
+     * Whether the SPDX license [id] alone satisfies [node], so that it is one of the ways the expression allows use, as
+     * the approval reads them: a license satisfies itself, compared in canonical form and regardless of case, but not
+     * as one with an exception; an OR needs one operand satisfied, an AND every one. `MIT` thus satisfies
+     * `MIT AND (Apache-2.0 OR MIT)`, but not `MIT AND GPL-3.0-only`.
+     */
+    private fun satisfiedAlone(node: SpdxExpression.Node, id: String): Boolean = when (node) {
+        is SpdxExpression.Node.Leaf -> (node.canonical() as? SpdxExpression.Node.Leaf)
+            ?.let { it.exception == null && it.id.equals(id, ignoreCase = true) } == true
+        is SpdxExpression.Node.Or -> node.operands.any { satisfiedAlone(it, id) }
+        is SpdxExpression.Node.And -> node.operands.all { satisfiedAlone(it, id) }
+    }
+
+    /**
+     * What a module's license list declares: the syntax tree of each entry, or of the [builtIn] that stands for it;
+     * [unreviewed] for a list of several licenses that no built-in expression covers.
+     */
+    private class DeclaredLicenses(
+        val trees: List<SpdxExpression.Node?>,
+        val builtIn: String? = null,
+        val unreviewed: Boolean = false,
+    )
+
+    /**
+     * The license decisions of one resolution, by module id, and the modules [setAside] because their decision or their
+     * override cannot be applied; adds what it finds to [problems], and remembers which modules with a decision the
+     * input lists, and why others were left out, for [describeUnused].
+     */
+    private class Decisions(
+        private val decisions: Map<String, LicenseDecision>,
+        private val setAside: Set<String>,
+        private val problems: MutableList<String>,
+    ) {
+        private val seen = mutableSetOf<String>()
+        private val reasons = mutableMapOf<String, String>()
+
+        /**
+         * Records that the [modules] are left out, with [reason], why and what to do, unless one is recorded for a
+         * module already.
+         */
+        fun leftOut(modules: Collection<String>, reason: String) {
+            for (module in modules) {
+                if (module in decisions) reasons.putIfAbsent(module, reason)
+            }
+        }
+
+        /**
+         * Settles the module at [coordinates] when it is set aside or has a decision, and returns whether it did; the
+         * caller resolves any other module. A decided module goes into [entries] under the license its decision
+         * names: a `LicenseRef-` needs nothing declared, while an SPDX id has to be one of the ways the [declared]
+         * licenses, its list or the built-in expression that stands for it, allow it to be used on its own, compared in
+         * canonical form and written in the letter case of the SPDX license list, and fails for a list of several
+         * licenses that no built-in expression covers. One that is none of them is a problem, naming the entries as
+         * [written] and [note] about the module's metadata.
+         */
+        fun settle(
+            coordinates: Coordinates,
+            declared: () -> DeclaredLicenses,
+            written: List<String>,
+            entries: MutableMap<String, ResolvedDependency>,
+            note: () -> String = { "" },
+        ): Boolean {
+            val moduleId = coordinates.moduleId
+            val decision = decisions[moduleId]
+            if (decision != null) seen += moduleId
+            if (moduleId in setAside) return true
+            if (decision == null) return false
+            val licenses by lazy(declared)
+            val reference = DECIDED_REFERENCE.matches(decision.license)
+            val start = "License decision for '$coordinates'${note()} names '${decision.license}'"
+            // the list may mean that all its licenses apply, so one of them alone could drop the others
+            if (!reference && licenses.unreviewed) {
+                problems += "$start for its declared licenses ${quote(written)}, a list of several licenses the " +
+                    "plugin has not reviewed: add the list to the plugin's built-in expressions, or name terms of " +
+                    "our own as a LicenseRef-"
+                return true
+            }
+            // a LicenseRef- names terms of our own, which nothing has to declare
+            val license = if (reference) decision.license else declaredId(moduleId, decision.license, licenses.trees)
+            if (license != null) {
+                entries[moduleId] = ResolvedDependency(coordinates, listOf(DecidedLicense(license, decision.url)))
+                return true
+            }
+            val readAs = licenses.builtIn?.let { ", read as the plugin's built-in expression '$it'," }.orEmpty()
+            problems += if (written.isEmpty()) {
+                "$start, but the module declares no license: name an approved license in overriddenLicenses " +
+                    "instead, or terms of our own as a LicenseRef-"
+            } else {
+                "$start, which is not one of the ways its declared licenses ${quote(written)}$readAs allow it to be " +
+                    "used: a decision accepts a license the module may be used under on its own, or names terms of " +
+                    "our own as a LicenseRef-"
+            }
+            return true
+        }
+
+        /**
+         * The SPDX id [license], which the decision for [moduleId] names, as [listedId] writes it, when it satisfies
+         * one of the [declared] trees on its own ([satisfiedAlone]), so that it is a way to use the module; null when
+         * it satisfies none.
+         */
+        private fun declaredId(moduleId: String, license: String, declared: List<SpdxExpression.Node?>): String? {
+            val decided = checkNotNull(listedId(license)) {
+                "License decision '$license' for '$moduleId' was not set aside"
+            }
+            return decided.takeIf { declared.filterNotNull().any { satisfiedAlone(it, decided) } }
+        }
+
+        /**
+         * A problem for each decision whose module the input does not list, so that none outlives its module, with the
+         * reason the module was left out, or else with [idForm], how the input names modules.
+         */
+        fun describeUnused(idForm: String): List<String> = (decisions.keys - seen).map { moduleId ->
+            val start = "License decision for '$moduleId' matches no dependency whose license is checked"
+            when (val reason = reasons[moduleId]) {
+                null -> "$start ($idForm): remove it, or correct the id"
+                else -> "$start, $reason"
+            }
+        }
     }
 
     // the caller has already set aside modules whose override names an unknown license, so one here is a bug

@@ -523,6 +523,60 @@ class GenerateSbomIntegrationTest {
     }
 
     @Test
+    fun `writes a license decision as the concluded license and names it in the output of every license task`() {
+        // a library under a license nobody approved, which the build decided to use under terms of its own
+        val gpl = PomLicense("GNU General Public License v3.0", "https://www.gnu.org/licenses/gpl-3.0.txt")
+        FixtureRepository.module(projectDir.resolve("repo"), "gpl-lib", "1.0.0", licenses = listOf(gpl))
+        setup(
+            """
+            decide(
+                "com.example:gpl-lib", "LicenseRef-example-commercial", "commercial license, contract 17",
+                "https://example.com/terms",
+            )
+            $fixedTimestamp
+            """.trimIndent(),
+            externalDependencies = false,
+        )
+        projectDir.resolve("build.gradle.kts").appendText(
+            "\n" + """
+            repositories {
+                maven { url = uri("repo") }
+            }
+            dependencies {
+                implementation("com.example:gpl-lib:1.0.0")
+            }
+            """.trimIndent()
+        )
+
+        // with the configuration cache, which stores the decisions as task inputs
+        val tasks = listOf("generateSbom", "checkApprovedLicenses", "updateThirdPartyLicenses")
+        val result = gradleRunner(*tasks.toTypedArray(), "--configuration-cache").build()
+
+        val licenses = mapper.readTree(sbom())["components"].first { it["name"].asText() == "gpl-lib" }["licenses"]
+        // what the POM declares stays as CycloneDX wrote it, and the decision comes next to it
+        assertThat(licenses.toList().dropLast(1)).isNotEmpty.allSatisfy { declared ->
+            assertThat(declared["license"]["acknowledgement"].asText()).isEqualTo("declared")
+        }
+        val concluded = """{ "license": { "name": "LicenseRef-example-commercial", """ +
+            """"url": "https://example.com/terms", "acknowledgement": "concluded" } }"""
+        assertThat(licenses.last()).isEqualTo(mapper.readTree(concluded))
+        val schema = Version.fromVersionString(mapper.readTree(sbom())["specVersion"].asText())
+        assertThat(JsonParser().validate(sbom().readBytes(), schema).map { it.message }).isEmpty()
+        val report = projectDir.resolve("build/tmp/third-party-licenses/licenses").readText()
+        assertThat(report.lines().single { "com.example:gpl-lib" in it })
+            .contains("| LicenseRef-example-commercial | https://example.com/terms")
+        // the reason stays in the build, out of what ships
+        assertThat(sbom().readText()).doesNotContain("contract 17")
+        assertThat(report).doesNotContain("contract 17")
+        val decided = "uses the license decisions the build declares: com.example:gpl-lib under " +
+            "LicenseRef-example-commercial (commercial license, contract 17)"
+        for (task in tasks) {
+            assertThat(result.output).describedAs(task).contains("Task ':$task' $decided")
+        }
+        assertThat(result.output).contains("All 1 dependencies have approved licenses or license decisions.")
+    }
+
+    @Test
     fun `writes one concluded expression for a dependency offering a choice of licenses`() {
         // the two license elements of its POM, which CycloneDX maps to an id each, a choice the plugin has reviewed
         FixtureRepository.module(

@@ -61,10 +61,17 @@ internal data class ProductDetails(
 
 /**
  * The merged document before [SbomNormalizer] rewrites it, why the product is incomplete, empty when it is complete or
- * when its only gap is the one [ProductDetails.declaredIdentifiedGapReasons] declares, and the identified components
- * that declaration covers, sorted, so that the build can say why they stay undescribed; empty without a declaration.
+ * when its only gap is the one [ProductDetails.declaredIdentifiedGapReasons] declares, the identified components that
+ * declaration covers, sorted, so that the build can say why they stay undescribed, empty without a declaration, and
+ * the [warnings] about what the merge settled on its own, each a sentence that follows the name of the product, such as
+ * parts that conclude one license with different URLs.
  */
-internal class MergedSbom(val root: ObjectNode, val incompleteReasons: List<String>, val declaredGap: List<String>)
+internal class MergedSbom(
+    val root: ObjectNode,
+    val incompleteReasons: List<String>,
+    val declaredGap: List<String>,
+    val warnings: List<String>,
+)
 
 /**
  * A part that [SbomMerger] read and accepted, its top-level component named [ref] and [name], its spec version kept as
@@ -135,11 +142,12 @@ internal object SbomMerger {
 
     /**
      * What one [entry] for a component, from the part [source], concludes: the [ids] of its license objects, the `id`
-     * or else the `name` of each, and its [expressions]. The product takes the whole `licenses` list of [entry] when
-     * that conclusion stands.
+     * or else the `name` of each, the `url` of each by that id, null for one without, and its [expressions]. The
+     * product takes the whole `licenses` list of [entry] when that conclusion stands.
      */
     private class Conclusion(
         val ids: Set<String>,
+        val urls: Map<String, String?>,
         val expressions: Set<String>,
         val source: String,
         val entry: ObjectNode,
@@ -198,7 +206,9 @@ internal object SbomMerger {
      * nor an http(s) URL, a part that cannot be read or that uses the `bom-ref` of the product, a `bom-ref` defined for
      * two nodes, parts that contradict each other, a [ProductDetails.hostParts] name that is neither a part nor
      * expected, a [ProductDetails.licenseConflicts] entry that settles no conflict, and a
-     * [ProductDetails.declaredIdentifiedGapReasons] without the gap it declares.
+     * [ProductDetails.declaredIdentifiedGapReasons] without the gap it declares. Parts that conclude one license object
+     * with different URLs do not fail it: the product keeps the URL of the part whose conclusion stands, and
+     * [MergedSbom.warnings] says so.
      */
     fun merge(parts: List<SbomPart>, product: ProductDetails): MergedSbom {
         SbomEnricher.requireCreator(product.creator)
@@ -242,7 +252,7 @@ internal object SbomMerger {
         settleReplaced(components, sorted, gaps.replacements)
         // after the drop, so that a component the product leaves out neither needs licenseConflicts nor clashes
         requireAgreeingHashes(components)
-        concludeLicenses(components, product.licenseConflicts)
+        val warnings = concludeLicenses(components, product.licenseConflicts)
         requireUniqueNestedRefs(components, product)
 
         val declared = product.declaredIdentifiedGapReasons.isNotEmpty()
@@ -258,7 +268,7 @@ internal object SbomMerger {
         removeDisputedLabels(components)
         val identified = gaps.undescribed + keptOutside
         val root = assemble(product, sorted, components.values.map { it.node }, dependencies, gaps.reasons, identified)
-        return MergedSbom(root, gaps.reported + kept, if (declared) identified.sorted() else emptyList())
+        return MergedSbom(root, gaps.reported + kept, if (declared) identified.sorted() else emptyList(), warnings)
     }
 
     /** Reads and checks [part]; every failure names its source. */
@@ -472,17 +482,21 @@ internal object SbomMerger {
      */
     private fun conclusionOf(component: ObjectNode, source: String): Conclusion? {
         val ids = sortedSetOf<String>()
+        val urls = mutableMapOf<String, String?>()
         val expressions = sortedSetOf<String>()
         for (entry in component.get("licenses") as? ArrayNode ?: return null) {
+            if (!BomFilter.isConcluded(entry)) continue
             val license = entry.get("license") as? ObjectNode
-            // a license object carries its acknowledgement inside, an expression next to its text
-            if ((license ?: entry).get("acknowledgement")?.asText() != "concluded") continue
             val text = if (license != null) license.get("id") ?: license.get("name") else entry.get("expression")
             val value = text?.takeIf { it.isTextual }?.asText() ?: continue
-            if (license != null) ids.add(value) else expressions.add(value)
+            if (license == null) {
+                expressions.add(value)
+            } else if (ids.add(value)) {
+                urls[value] = license.get("url")?.takeIf { it.isTextual }?.asText()
+            }
         }
         if (ids.isEmpty() && expressions.isEmpty()) return null
-        return Conclusion(ids, expressions, source, component)
+        return Conclusion(ids, urls, expressions, source, component)
     }
 
     /**
@@ -657,10 +671,12 @@ internal object SbomMerger {
      * product states the conclusion whichever entry won the other fields. Where entries conclude differently, the
      * entry whose conclusion [licenseConflicts] gives for the module wins (see [Conclusion.matches]); the merge fails
      * without such an entry, when no entry's conclusion matches it, and on an entry for a module whose parts do not
-     * conclude differently.
+     * conclude differently. Returns a warning for every license object that an entry concluding what stands gives
+     * another URL than the standing entry, see [differentUrls].
      */
-    private fun concludeLicenses(components: Map<String, Owned>, licenseConflicts: Map<String, String>) {
+    private fun concludeLicenses(components: Map<String, Owned>, licenseConflicts: Map<String, String>): List<String> {
         val settled = mutableSetOf<String>()
+        val warnings = mutableListOf<String>()
         for ((ref, owned) in components) {
             val first = owned.conclusions.firstOrNull() ?: continue
             val differing = owned.conclusions.firstOrNull { !it.sameAs(first) }
@@ -681,6 +697,8 @@ internal object SbomMerger {
                         " for '$ref'; give one of those: $CONCLUSION_FORMS"
                 )
             }
+            val agreeing = owned.conclusions.filter { it !== standing && it.sameAs(standing) }
+            warnings += differentUrls(ref, standing, agreeing)
             if (standing.entry === owned.node) continue
             owned.node.set<JsonNode>("licenses", standing.entry.get("licenses").deepCopy())
             owned.fieldSources["licenses"] = standing.source
@@ -693,7 +711,27 @@ internal object SbomMerger {
                     stale.sorted().joinToString(", ") { "'$it'" } + "; remove those entries"
             )
         }
+        return warnings
     }
+
+    /**
+     * A warning for every license object that one of the [agreeing] conclusions for [ref], which conclude what the
+     * [standing] one does, gives another URL than [standing], a missing one included, as two builds that decide one
+     * `LicenseRef-` with different URLs do. The product keeps the URL of [standing]: the license is the same and only
+     * the link to its terms differs, which `licenseConflicts` does not settle and the build files of the parts have to
+     * align, a prebuilt part at its next release.
+     */
+    private fun differentUrls(ref: String, standing: Conclusion, agreeing: List<Conclusion>): List<String> =
+        agreeing.flatMap { other ->
+            standing.urls.filter { (license, url) -> other.urls[license] != url }.map { (license, url) ->
+                "concludes '$license' for '$ref' with ${describeUrl(url)} from '${standing.source}', while " +
+                    "'${other.source}' gives ${describeUrl(other.urls[license])}; give it the same URL in the builds " +
+                    "of both parts: the url of the license decision behind it, or none"
+            }
+        }
+
+    /** A license URL as the messages write it. */
+    private fun describeUrl(url: String?) = if (url == null) "no URL" else "the URL $url"
 
     /** The module id of [owned], `group:name` as the license options write it, or the name alone without a group. */
     private fun moduleId(owned: Owned): String {

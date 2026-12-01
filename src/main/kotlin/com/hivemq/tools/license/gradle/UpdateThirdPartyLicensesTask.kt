@@ -100,7 +100,7 @@ abstract class UpdateThirdPartyLicensesTask : LicenseResolvingTask() {
         <body>
 
         <h2>Third Party Licenses</h2>
-        <p>$productName uses the following third party libraries</p>
+        <p>${escapeHtml(productName)} uses the following third party libraries</p>
 
         <table>
             <tbody>
@@ -115,30 +115,38 @@ abstract class UpdateThirdPartyLicensesTask : LicenseResolvingTask() {
     )
 
     // a dependency under several licenses at once is listed as "MIT AND ISC", with one URL per license that has one
-    private fun StringBuilder.addLinePlaintext(coordinates: Coordinates, licenses: List<KnownLicense>) =
+    private fun StringBuilder.addLinePlaintext(coordinates: Coordinates, licenses: List<ResolvedLicense>) =
         //@formatter:off
         append(" ${"%-74s".format(coordinates.moduleId)} | ${"%-41s".format(coordinates.version)} | ${"%-13s".format(licenses.joinToString(" AND ") { it.id })} | ${licenses.urls().joinToString(", ")}\n")
         //@formatter:on
 
-    private fun List<KnownLicense>.urls() = map { it.url }.filter { it.isNotBlank() }
+    private fun List<ResolvedLicense>.urls() = mapNotNull { it.url }.filter { it.isNotBlank() }
 
     // every link on its own line, and a license without a URL leaves the cell empty
-    private fun StringBuilder.addLineHtml(coordinates: Coordinates, licenses: List<KnownLicense>) {
-        val links = licenses.urls().map { """<a href="$it">$it</a>""" }
-        val lines = listOf(
-            "    <tr>",
-            "        <td>${coordinates.moduleId}</td>",
-            "        <td>${coordinates.version}</td>",
-            "        <td>${licenses.joinToString(" AND ") { it.id }}</td>",
-            "        <td>",
-        ) + links.mapIndexed { index, link ->
-            "            $link" + if (index < links.lastIndex) "<br>" else ""
-        } + listOf(
-            "        </td>",
-            "    </tr>",
-        )
+    private fun StringBuilder.addLineHtml(coordinates: Coordinates, licenses: List<ResolvedLicense>) {
+        val links = licenses.urls().map(::escapeHtml).map { """<a href="$it">$it</a>""" }
+        val lines = buildList {
+            add("    <tr>")
+            add("        <td>${escapeHtml(coordinates.moduleId)}</td>")
+            add("        <td>${escapeHtml(coordinates.version)}</td>")
+            add("        <td>${escapeHtml(licenses.joinToString(" AND ") { it.id })}</td>")
+            add("        <td>")
+            links.forEachIndexed { index, link ->
+                add("            $link" + if (index < links.lastIndex) "<br>" else "")
+            }
+            add("        </td>")
+            add("    </tr>")
+        }
         append(lines.joinToString("\n", postfix = "\n"))
     }
+
+    /**
+     * [text] with the characters HTML gives a meaning escaped, in every cell and in the project name, so that a URL a
+     * license decision gives, such as one with `&copy;` in its query, links where the plaintext report and the SBOM
+     * point, in an attribute as in the text.
+     */
+    private fun escapeHtml(text: String) = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        .replace("\"", "&quot;").replace("'", "&#39;")
 
     private fun StringBuilder.addFooterPlaintext() = append(
         """

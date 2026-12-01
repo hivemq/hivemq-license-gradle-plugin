@@ -43,6 +43,46 @@ class PnpmFrontendLicensesIntegrationTest {
         .withArguments("updateFrontendLicenses")
 
     @Test
+    fun `manually registered task applies a decision of its own to a package`() {
+        projectDir.resolve("settings.gradle.kts").writeText("""rootProject.name = "frontend-project"""")
+        projectDir.resolve("frontend-licenses.json").writeText(
+            """
+            {
+              "Proprietary": [
+                { "name": "closed-pkg", "versions": ["2.0.0"], "license": "Proprietary" }
+              ]
+            }
+            """.trimIndent()
+        )
+        projectDir.resolve("build.gradle.kts").writeText(
+            """
+            import com.hivemq.tools.license.gradle.UpdateThirdPartyLicensesTask
+
+            plugins {
+                java
+                id("com.hivemq.tools.license")
+            }
+
+            tasks.register("updateFrontendLicenses", UpdateThirdPartyLicensesTask::class.java) {
+                projectName.set("Frontend")
+                outputFileNamePrefix.set("frontend-")
+                dependencyLicense.set(layout.projectDirectory.file("frontend-licenses.json"))
+                outputDirectory.set(layout.buildDirectory.dir("tmp/third-party-licenses"))
+                decide("closed-pkg", "LicenseRef-example", "bought for the frontend", "https://example.com/terms")
+            }
+            """.trimIndent()
+        )
+
+        val result = gradleRunner().build()
+
+        assertThat(result.task(":updateFrontendLicenses")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
+        val line = projectDir.resolve("build/tmp/third-party-licenses/frontend-licenses").readLines()
+            .single { "closed-pkg" in it }
+        assertThat(line).contains("| LicenseRef-example | https://example.com/terms")
+        assertThat(result.output).contains("closed-pkg under LicenseRef-example (bought for the frontend)")
+    }
+
+    @Test
     fun `manually registered task generates a prefixed report from a pnpm license file`() {
         projectDir.resolve("settings.gradle.kts").writeText("""rootProject.name = "frontend-project"""")
         projectDir.resolve("frontend-licenses.json").writeText(
@@ -98,6 +138,51 @@ class PnpmFrontendLicensesIntegrationTest {
             .contains("ISC")
         // a scoped package of the own prefix is left out without any list
         assertThat(text).doesNotContain("@example/internal-widget")
+    }
+
+    @Test
+    fun `manually registered task gets neither the decisions nor the overrides of the extension`() {
+        projectDir.resolve("settings.gradle.kts").writeText("""rootProject.name = "frontend-project"""")
+        projectDir.resolve("frontend-licenses.json").writeText(
+            """
+            {
+              "MIT": [
+                { "name": "react", "versions": ["18.2.0"], "license": "MIT" }
+              ]
+            }
+            """.trimIndent()
+        )
+        projectDir.resolve("build.gradle.kts").writeText(
+            """
+            import com.hivemq.tools.license.gradle.UpdateThirdPartyLicensesTask
+
+            plugins {
+                java
+                id("com.hivemq.tools.license")
+            }
+
+            hivemqLicense {
+                // both name what the backend's BOM lists, which a frontend report does not
+                decide("com.example:backend-lib", "LicenseRef-example", "reviewed for the backend")
+                overriddenLicenses.put("react", "Apache-2.0")
+            }
+            tasks.register("updateFrontendLicenses", UpdateThirdPartyLicensesTask::class.java) {
+                projectName.set("Frontend")
+                outputFileNamePrefix.set("frontend-")
+                dependencyLicense.set(layout.projectDirectory.file("frontend-licenses.json"))
+                outputDirectory.set(layout.buildDirectory.dir("tmp/third-party-licenses"))
+            }
+            """.trimIndent()
+        )
+
+        val result = gradleRunner().build()
+
+        // an inherited decision would fail the task as unused, and an inherited override would list react as Apache
+        assertThat(result.task(":updateFrontendLicenses")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
+        val line = projectDir.resolve("build/tmp/third-party-licenses/frontend-licenses").readLines()
+            .single { "react" in it }
+        assertThat(line).contains("| MIT").doesNotContain("Apache")
+        assertThat(result.output).doesNotContain("license decisions")
     }
 
     @Test
