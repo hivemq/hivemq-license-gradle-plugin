@@ -15,6 +15,9 @@
  */
 package com.hivemq.tools.license.gradle
 
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
+import com.hivemq.tools.license.gradle.sbom.NpmBoms
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.Test
@@ -36,6 +39,12 @@ class LicenseResolverResolveLicensesTest {
         val file = tempDir.resolve("bom.json")
         file.writeText(json)
         return file
+    }
+
+    /** The coordinates that [text], `group:name:version` or `name:version`, names, as the result keys an entry. */
+    private fun key(text: String): Coordinates {
+        val parts = text.split(':')
+        return if (parts.size == 2) Coordinates("", parts[0], parts[1]) else Coordinates(parts[0], parts[1], parts[2])
     }
 
     /** A BOM with one component, `com.example:expr-lib:1.0.0`, declaring its license as [expression]. */
@@ -80,7 +89,7 @@ class LicenseResolverResolveLicensesTest {
     /** `com.example:lib` as resolved from a BOM whose license list holds [entries]. */
     private fun libWith(vararg entries: String): ResolvedDependency =
         LicenseResolver.resolveLicenses(writeEntriesBom(*entries), defaultIgnoredPrefixes, defaultAllowedArtifacts)
-            .getValue("com.example:lib")
+            .getValue(key("com.example:lib:1.0.0"))
 
     private fun idEntry(spdxId: String) = """{ "license": { "id": "$spdxId" } }"""
 
@@ -92,17 +101,26 @@ class LicenseResolverResolveLicensesTest {
     private fun taggedIdEntry(spdxId: String, acknowledgement: String) =
         """{ "license": { "id": "$spdxId", "acknowledgement": "$acknowledgement" } }"""
 
-    /** The dependencies of [bom] resolved with the license [decisions], the [overrides] and the [provided] modules. */
+    /**
+     * The dependencies of [bom] resolved with the license [decisions], the [overrides] and the [provided] modules; with
+     * [lenient], an unused decision is reported only when the BOM holds a module of its form, as for every license task
+     * but `checkApprovedLicenses`, or, for a package name, when the build does not declare bundled BOMs
+     * ([bundledBomsDeclared]).
+     */
     private fun resolveDeciding(
         bom: File,
         vararg decisions: Pair<String, LicenseDecision>,
         overrides: Map<String, String> = emptyMap(),
         provided: Set<String> = emptySet(),
+        lenient: Boolean = false,
+        bundledBomsDeclared: Boolean = false,
     ) = LicenseResolver.resolveLicenses(
         bom, defaultIgnoredPrefixes, defaultAllowedArtifacts,
         overriddenLicenses = overrides,
         licenseDecisions = mapOf(*decisions),
         providedModules = provided,
+        reportEveryUnusedDecision = !lenient,
+        buildDeclaresBundledBoms = bundledBomsDeclared,
     )
 
     /** A decision for `com.example:lib` naming [license], with a reason and, when given, a [url]. */
@@ -141,7 +159,7 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
         assertThat(result).hasSize(1)
-        val entry = result["com.google.guava:guava"]!!
+        val entry = result[key("com.google.guava:guava:32.1.3-jre")]!!
         assertThat(entry.coordinates.group).isEqualTo("com.google.guava")
         assertThat(entry.coordinates.name).isEqualTo("guava")
         assertThat(entry.coordinates.version).isEqualTo("32.1.3-jre")
@@ -179,8 +197,8 @@ class LicenseResolverResolveLicensesTest {
 
         assertThat(result).hasSize(2)
         val keys = result.keys.toList()
-        assertThat(keys[0]).isEqualTo("com.fasterxml.jackson.core:jackson-databind")
-        assertThat(keys[1]).isEqualTo("org.slf4j:slf4j-api")
+        assertThat(keys[0]).isEqualTo(key("com.fasterxml.jackson.core:jackson-databind:2.15.0"))
+        assertThat(keys[1]).isEqualTo(key("org.slf4j:slf4j-api:2.0.9"))
     }
 
     @Test
@@ -205,7 +223,7 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
         assertThat(result).hasSize(1)
-        assertThat(result).containsKey("com.hivemq:hivemq-mqtt-client")
+        assertThat(result).containsKey(key("com.hivemq:hivemq-mqtt-client:1.3.0"))
     }
 
     @Test
@@ -236,7 +254,8 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result.getValue("org.eclipse.jetty:jetty-util").licenses).containsExactly(KnownLicense.APACHE_2_0)
+        assertThat(result.getValue(key("org.eclipse.jetty:jetty-util:1.0.0")).licenses)
+            .containsExactly(KnownLicense.APACHE_2_0)
     }
 
     @Test
@@ -320,7 +339,8 @@ class LicenseResolverResolveLicensesTest {
         )
 
         assertThat(result).hasSize(1)
-        assertThat(result["javax.annotation:javax.annotation-api"]!!.licenses).containsExactly(KnownLicense.CDDL_1_1)
+        assertThat(result[key("javax.annotation:javax.annotation-api:1.3.2")]!!.licenses)
+            .containsExactly(KnownLicense.CDDL_1_1)
     }
 
     @Test
@@ -350,7 +370,8 @@ class LicenseResolverResolveLicensesTest {
         )
 
         assertThat(result).hasSize(1)
-        assertThat(result["javax.annotation:javax.annotation-api"]!!.licenses).containsExactly(KnownLicense.CDDL_1_1)
+        assertThat(result[key("javax.annotation:javax.annotation-api:1.3.2")]!!.licenses)
+            .containsExactly(KnownLicense.CDDL_1_1)
     }
 
     @Test
@@ -438,7 +459,8 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
         assertThat(result).hasSize(1)
-        assertThat(result["javax.annotation:javax.annotation-api"]!!.licenses).containsExactly(KnownLicense.CDDL_1_1)
+        assertThat(result[key("javax.annotation:javax.annotation-api:1.3.2")]!!.licenses)
+            .containsExactly(KnownLicense.CDDL_1_1)
     }
 
     @Test
@@ -461,7 +483,8 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
         assertThat(result).hasSize(1)
-        assertThat(result["javax.annotation:javax.annotation-api"]!!.licenses).containsExactly(KnownLicense.CDDL_1_1)
+        assertThat(result[key("javax.annotation:javax.annotation-api:1.3.2")]!!.licenses)
+            .containsExactly(KnownLicense.CDDL_1_1)
     }
 
     @Test
@@ -488,7 +511,8 @@ class LicenseResolverResolveLicensesTest {
         )
 
         assertThat(result).hasSize(1)
-        assertThat(result["javax.annotation:javax.annotation-api"]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
+        assertThat(result[key("javax.annotation:javax.annotation-api:1.3.2")]!!.licenses)
+            .containsExactly(KnownLicense.APACHE_2_0)
     }
 
     @Test
@@ -513,7 +537,7 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
         assertThat(result).hasSize(1)
-        assertThat(result["com.example:some-lib"]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
+        assertThat(result[key("com.example:some-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
     }
 
     // --- own modules and nested components ---
@@ -542,6 +566,28 @@ class LicenseResolverResolveLicensesTest {
             .hasMessageContaining("declares CycloneDX specVersion $specVersion, which has no component properties, so ")
             .hasMessageContaining("cannot be told from an internal one; set the schemaVersion of ")
             .hasMessageContaining("generateDependencyBom, or of the task that writes it, to 1.3 or later")
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["1.6", "null", "[\"1.6\"]"])
+    fun `fails for a BOM whose specVersion is not text`(specVersion: String) {
+        val bom = writeBom(
+            """
+            {
+              "bomFormat": "CycloneDX",
+              "specVersion": $specVersion,
+              "components": [
+                { "group": "com.hivemq", "name": "hivemq-brand-new", "version": "1.0.0" }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, OwnModules.PUBLIC_HIVEMQ_MODULES)
+        }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("The BOM '${bom.absolutePath}' has a specVersion that is not text, $specVersion:")
     }
 
     @Test
@@ -931,12 +977,13 @@ class LicenseResolverResolveLicensesTest {
             OwnModules.PUBLIC_HIVEMQ_MODULES,
         )
 
-        assertThat(result).containsOnlyKeys("com.google.guava:guava", "com.hivemq:hivemq-extension-sdk")
+        assertThat(result)
+            .containsOnlyKeys(key("com.google.guava:guava:32.1.3-jre"), key("com.hivemq:hivemq-extension-sdk:4.0.0"))
     }
 
-    // 1.3 and later pass; another major, or a value that is no text, is left to generateSbom, which rejects both
+    // 1.3 and later pass; another major is left to generateSbom, which rejects it
     @ParameterizedTest
-    @ValueSource(strings = ["\"1.3\"", "\"1.10\"", "\"1.6.1\"", "\"2.0\"", "1.2"])
+    @ValueSource(strings = ["\"1.3\"", "\"1.10\"", "\"1.6.1\"", "\"2.0\""])
     fun `leaves an own module without a license out whatever specVersion the old-version check lets through`(
         specVersion: String,
     ) {
@@ -1005,7 +1052,7 @@ class LicenseResolverResolveLicensesTest {
         )
 
         // the hidden module ships with what is nested in it, the provided one does not ship at all
-        assertThat(result).containsOnlyKeys("org.example:below-internal", "org.example:lib")
+        assertThat(result).containsOnlyKeys(key("org.example:below-internal:1.0"), key("org.example:lib:1.0"))
     }
 
     @Test
@@ -1095,7 +1142,7 @@ class LicenseResolverResolveLicensesTest {
             OwnModules.PUBLIC_HIVEMQ_MODULES,
         )
 
-        assertThat(result).containsOnlyKeys("org.slf4j:slf4j-api")
+        assertThat(result).containsOnlyKeys(key("org.slf4j:slf4j-api:2.0.9"))
     }
 
     @Test
@@ -1136,7 +1183,7 @@ class LicenseResolverResolveLicensesTest {
             providedModules = setOf("com.hivemq:hivemq-internal-sdk"),
         )
 
-        assertThat(result).containsOnlyKeys("org.example:lib")
+        assertThat(result).containsOnlyKeys(key("org.example:lib:1.0"))
     }
 
     @Test
@@ -1178,7 +1225,7 @@ class LicenseResolverResolveLicensesTest {
             providedModules = setOf("org.example:provided"),
         )
 
-        assertThat(result).containsOnlyKeys("com.hivemq:hivemq-extension-sdk")
+        assertThat(result).containsOnlyKeys(key("com.hivemq:hivemq-extension-sdk:4.0.0"))
     }
 
     @Test
@@ -1201,7 +1248,8 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, OwnModules.PUBLIC_HIVEMQ_MODULES)
 
-        assertThat(result.getValue("com.hivemq:hivemq-extension-sdk").licenses).containsExactly(KnownLicense.APACHE_2_0)
+        assertThat(result.getValue(key("com.hivemq:hivemq-extension-sdk:4.57.0-SNAPSHOT")).licenses)
+            .containsExactly(KnownLicense.APACHE_2_0)
     }
 
     @Test
@@ -1230,7 +1278,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result).containsOnlyKeys("org.example:part")
+        assertThat(result).containsOnlyKeys(key("org.example:part:1.0"))
     }
 
     @Test
@@ -1260,7 +1308,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result).containsOnlyKeys("org.example:inner", "org.example:outer")
+        assertThat(result).containsOnlyKeys(key("org.example:inner:1.0"), key("org.example:outer:1.0"))
     }
 
     @Test
@@ -1288,7 +1336,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result).containsOnlyKeys("org.example:part")
+        assertThat(result).containsOnlyKeys(key("org.example:part:1.0"))
     }
 
     // --- license ids regardless of case ---
@@ -1314,7 +1362,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:lower-lib"]!!.licenses).containsExactly(KnownLicense.MIT)
+        assertThat(result[key("com.example:lower-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.MIT)
     }
 
     @Test
@@ -1341,7 +1389,7 @@ class LicenseResolverResolveLicensesTest {
             overriddenLicenses = mapOf("com.example:lower-lib" to "apache-2.0"),
         )
 
-        assertThat(result["com.example:lower-lib"]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
+        assertThat(result[key("com.example:lower-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
     }
 
     // --- provided modules ---
@@ -1367,7 +1415,7 @@ class LicenseResolverResolveLicensesTest {
             providedModules = setOf("com.example:provided-lib"),
         )
 
-        assertThat(result.keys).containsExactly("com.google.guava:guava")
+        assertThat(result.keys).containsExactly(key("com.google.guava:guava:33.4.0-jre"))
     }
 
     @Test
@@ -1404,7 +1452,7 @@ class LicenseResolverResolveLicensesTest {
             providedModules = setOf("com.hivemq:hivemq-extension-sdk", "org.slf4j:slf4j-api"),
         )
 
-        assertThat(result).containsOnlyKeys("com.hivemq:hivemq-extension-sdk")
+        assertThat(result).containsOnlyKeys(key("com.hivemq:hivemq-extension-sdk:4.0.0"))
     }
 
     @Test
@@ -1438,7 +1486,7 @@ class LicenseResolverResolveLicensesTest {
             providedModules = setOf("com.hivemq:hivemq-internal-sdk", "com.hivemq:hivemq-extension-sdk"),
         )
 
-        assertThat(result).containsOnlyKeys("com.hivemq:hivemq-extension-sdk")
+        assertThat(result).containsOnlyKeys(key("com.hivemq:hivemq-extension-sdk:4.0.0"))
     }
 
     @Test
@@ -1462,7 +1510,7 @@ class LicenseResolverResolveLicensesTest {
             providedModules = setOf("com.example:provided-lib"),
         )
 
-        assertThat(result.keys).containsExactly("com.google.guava:guava")
+        assertThat(result.keys).containsExactly(key("com.google.guava:guava:33.4.0-jre"))
     }
 
     @Test
@@ -1500,7 +1548,7 @@ class LicenseResolverResolveLicensesTest {
             providedModules = setOf("org.slf4j:slf4j-api", "com.hivemq:hivemq-anything"),
         )
 
-        assertThat(result).containsOnlyKeys("com.hivemq:hivemq-anything")
+        assertThat(result).containsOnlyKeys(key("com.hivemq:hivemq-anything:1.0.0"))
     }
 
     @Test
@@ -1535,7 +1583,7 @@ class LicenseResolverResolveLicensesTest {
             providedModules = setOf("com.hivemq:hivemq-extension-sdk"),
         )
 
-        assertThat(result).containsOnlyKeys("com.hivemq:hivemq-extension-sdk")
+        assertThat(result).containsOnlyKeys(key("com.hivemq:hivemq-extension-sdk:4.0.0"))
     }
 
     @Test
@@ -1560,7 +1608,7 @@ class LicenseResolverResolveLicensesTest {
             providedModules = setOf("org.slf4j:slf4j-api"),
         )
 
-        assertThat(result.keys).containsExactly("com.google.guava:guava")
+        assertThat(result.keys).containsExactly(key("com.google.guava:guava:33.4.0-jre"))
     }
 
     @Test
@@ -1587,7 +1635,7 @@ class LicenseResolverResolveLicensesTest {
             providedModules = setOf("org.slf4j:slf4j-api"),
         )
 
-        assertThat(result.keys).containsExactly("com.google.guava:guava")
+        assertThat(result.keys).containsExactly(key("com.google.guava:guava:33.4.0-jre"))
     }
 
     @Test
@@ -1642,7 +1690,7 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
         assertThat(result).hasSize(1)
-        assertThat(result["com.example:dual-lib"]!!.licenses).containsExactly(KnownLicense.CDDL_1_0)
+        assertThat(result[key("com.example:dual-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.CDDL_1_0)
     }
 
     @Test
@@ -1666,7 +1714,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:dual-lib"]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
+        assertThat(result[key("com.example:dual-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
     }
 
     @Test
@@ -1675,7 +1723,8 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.MIT, KnownLicense.ISC)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses)
+            .containsExactly(KnownLicense.MIT, KnownLicense.ISC)
     }
 
     @Test
@@ -1694,7 +1743,8 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.MIT, KnownLicense.ISC)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses)
+            .containsExactly(KnownLicense.MIT, KnownLicense.ISC)
     }
 
     @Test
@@ -1713,7 +1763,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
     }
 
     @Test
@@ -1732,7 +1782,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.MIT)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.MIT)
     }
 
     @Test
@@ -1791,7 +1841,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.MIT)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.MIT)
     }
 
     @Test
@@ -1800,7 +1850,8 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.APACHE_2_0, KnownLicense.MIT)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses)
+            .containsExactly(KnownLicense.APACHE_2_0, KnownLicense.MIT)
     }
 
     @Test
@@ -1809,7 +1860,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.MIT)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.MIT)
     }
 
     @Test
@@ -1838,7 +1889,7 @@ class LicenseResolverResolveLicensesTest {
         val bom = writeModuleBom("jakarta.annotation", "jakarta.annotation-api", idEntry("EPL-2.0"), gpl)
 
         val lib = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
-            .getValue("jakarta.annotation:jakarta.annotation-api")
+            .getValue(key("jakarta.annotation:jakarta.annotation-api:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(KnownLicense.EPL_2_0)
         assertThat(lib.declaredExpression).isEqualTo("EPL-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0")
@@ -1876,7 +1927,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.MIT)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.MIT)
     }
 
     @Test
@@ -1885,7 +1936,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.ISC)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.ISC)
     }
 
     @Test
@@ -1914,7 +1965,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
     }
 
     @Test
@@ -1923,7 +1974,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.MIT)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.MIT)
     }
 
     @Test
@@ -1932,7 +1983,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.MIT)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.MIT)
     }
 
     @Test
@@ -1982,7 +2033,8 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.MIT, KnownLicense.ISC)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses)
+            .containsExactly(KnownLicense.MIT, KnownLicense.ISC)
     }
 
     @Test
@@ -1991,7 +2043,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
     }
 
     @Test
@@ -2035,7 +2087,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.MIT)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.MIT)
     }
 
     @Test
@@ -2079,7 +2131,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.MIT)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.MIT)
     }
 
     @Test
@@ -2088,7 +2140,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).containsExactly(KnownLicense.MIT)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.MIT)
     }
 
     @Test
@@ -2101,7 +2153,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).hasSize(11).contains(KnownLicense.MIT)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).hasSize(11).contains(KnownLicense.MIT)
     }
 
     @Test
@@ -2113,7 +2165,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result["com.example:expr-lib"]!!.licenses).hasSize(10)
+        assertThat(result[key("com.example:expr-lib:1.0.0")]!!.licenses).hasSize(10)
     }
 
     @Test
@@ -2177,7 +2229,7 @@ class LicenseResolverResolveLicensesTest {
         )
 
         val lib = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
-            .getValue("javax.servlet:javax.servlet-api")
+            .getValue(key("javax.servlet:javax.servlet-api:4.0.1"))
 
         assertThat(lib.licenses).containsExactly(KnownLicense.CDDL_1_1)
         assertThat(lib.declaredExpression).isNull()
@@ -2201,7 +2253,7 @@ class LicenseResolverResolveLicensesTest {
         )
 
         val sdk = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, OwnModules.PUBLIC_HIVEMQ_MODULES)
-            .getValue("com.hivemq:hivemq-extension-sdk")
+            .getValue(key("com.hivemq:hivemq-extension-sdk:4.57.0-SNAPSHOT"))
 
         assertThat(sdk.licenses).containsExactly(KnownLicense.APACHE_2_0)
         assertThat(sdk.declaredExpression).isNull()
@@ -2222,7 +2274,7 @@ class LicenseResolverResolveLicensesTest {
         val lib = LicenseResolver.resolveLicenses(
             bom, defaultIgnoredPrefixes, defaultAllowedArtifacts,
             overriddenLicenses = mapOf("com.example:lib" to "MIT"),
-        ).getValue("com.example:lib")
+        ).getValue(key("com.example:lib:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(KnownLicense.MIT)
         assertThat(lib.declaredExpression).isNull()
@@ -2243,7 +2295,7 @@ class LicenseResolverResolveLicensesTest {
         val bom = writeModuleBom("jakarta.annotation", "jakarta.annotation-api", idEntry("EPL-2.0"), gpl)
 
         val lib = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
-            .getValue("jakarta.annotation:jakarta.annotation-api")
+            .getValue(key("jakarta.annotation:jakarta.annotation-api:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(KnownLicense.EPL_2_0)
         assertThat(lib.declaredExpression).isEqualTo("EPL-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0")
@@ -2264,7 +2316,7 @@ class LicenseResolverResolveLicensesTest {
             overriddenLicenses = mapOf("net.logstash.logback:logstash-logback-encoder" to "MIT"),
         )
 
-        val lib = result.getValue("net.logstash.logback:logstash-logback-encoder")
+        val lib = result.getValue(key("net.logstash.logback:logstash-logback-encoder:1.0.0"))
         assertThat(lib.licenses).containsExactly(KnownLicense.MIT)
         assertThat(lib.declaredExpression).isNull()
     }
@@ -2356,7 +2408,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        val lib = result.getValue("net.logstash.logback:logstash-logback-encoder")
+        val lib = result.getValue(key("net.logstash.logback:logstash-logback-encoder:1.0.0"))
         assertThat(lib.declaredExpression).isEqualTo("Apache-2.0 AND MIT")
     }
 
@@ -2371,7 +2423,7 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
         // Jersey's own choice, and the bundled code under Apache-2.0 and CC0-1.0 that applies whichever is chosen
-        val lib = result.getValue("org.glassfish.jersey.core:jersey-common")
+        val lib = result.getValue(key("org.glassfish.jersey.core:jersey-common:1.0.0"))
         assertThat(lib.licenses)
             .containsExactlyInAnyOrder(KnownLicense.EPL_2_0, KnownLicense.APACHE_2_0, KnownLicense.CC0_1_0)
         assertThat(lib.declaredExpression)
@@ -2388,7 +2440,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        val lib = result.getValue("org.glassfish.jersey.core:jersey-client")
+        val lib = result.getValue(key("org.glassfish.jersey.core:jersey-client:1.0.0"))
         assertThat(lib.licenses).containsExactly(KnownLicense.EPL_2_0)
         assertThat(lib.declaredExpression).isEqualTo("EPL-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0")
     }
@@ -2401,7 +2453,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        val lib = result.getValue("org.jboss.resteasy:resteasy-tracing-api")
+        val lib = result.getValue(key("org.jboss.resteasy:resteasy-tracing-api:1.0.0"))
         assertThat(lib.licenses).containsExactly(KnownLicense.EPL_2_0)
         assertThat(lib.declaredExpression).isEqualTo("EPL-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0")
     }
@@ -2413,7 +2465,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        val lib = result.getValue("org.rocksdb:rocksdbjni")
+        val lib = result.getValue(key("org.rocksdb:rocksdbjni:1.0.0"))
         assertThat(lib.licenses).containsExactly(KnownLicense.APACHE_2_0)
         assertThat(lib.declaredExpression).isEqualTo("Apache-2.0 OR GPL-2.0-only")
     }
@@ -2425,7 +2477,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        val lib = result.getValue("net.java.dev.jna:jna")
+        val lib = result.getValue(key("net.java.dev.jna:jna:1.0.0"))
         assertThat(lib.licenses).containsExactly(KnownLicense.APACHE_2_0)
         assertThat(lib.declaredExpression).isEqualTo("LGPL-2.1-only OR Apache-2.0")
     }
@@ -2439,7 +2491,7 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
         // the POM says in a comment that the MIT entry covers copied code, so both apply and the report lists both
-        val lib = result.getValue("net.logstash.logback:logstash-logback-encoder")
+        val lib = result.getValue(key("net.logstash.logback:logstash-logback-encoder:1.0.0"))
         assertThat(lib.licenses).containsExactly(KnownLicense.APACHE_2_0, KnownLicense.MIT)
         assertThat(lib.declaredExpression).isEqualTo("Apache-2.0 AND MIT")
     }
@@ -2452,7 +2504,7 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
         // the name has no SPDX form of its own; the expression names it, and the approved alternative is elected
-        val lib = result.getValue("org.rocksdb:rocksdbjni")
+        val lib = result.getValue(key("org.rocksdb:rocksdbjni:1.0.0"))
         assertThat(lib.licenses).containsExactly(KnownLicense.APACHE_2_0)
         assertThat(lib.declaredExpression).isEqualTo("Apache-2.0 OR GPL-2.0-only")
     }
@@ -2469,7 +2521,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        val lib = result.getValue("com.unboundid:unboundid-ldapsdk")
+        val lib = result.getValue(key("com.unboundid:unboundid-ldapsdk:1.0.0"))
         assertThat(lib.licenses).containsExactly(KnownLicense.APACHE_2_0)
         assertThat(lib.declaredExpression)
             .isEqualTo("Apache-2.0 OR GPL-2.0-only OR LGPL-2.1-only OR LicenseRef-scancode-ldap-sdk-free-use")
@@ -2482,7 +2534,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        val lib = result.getValue("net.logstash.logback:logstash-logback-encoder")
+        val lib = result.getValue(key("net.logstash.logback:logstash-logback-encoder:1.0.0"))
         assertThat(lib.licenses).containsExactly(KnownLicense.APACHE_2_0)
         assertThat(lib.declaredExpression).isNull()
     }
@@ -2495,7 +2547,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
-        assertThat(result.getValue("net.logstash.logback:logstash-logback-encoder").declaredExpression)
+        assertThat(result.getValue(key("net.logstash.logback:logstash-logback-encoder:1.0.0")).declaredExpression)
             .isEqualTo("Apache-2.0 AND MIT")
     }
 
@@ -2508,7 +2560,8 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
         // neither OR nor AND depends on the order, and a URL CycloneDX writes differs between its versions
-        assertThat(result.getValue("org.rocksdb:rocksdbjni").declaredExpression).isEqualTo("Apache-2.0 OR GPL-2.0-only")
+        assertThat(result.getValue(key("org.rocksdb:rocksdbjni:1.0.0")).declaredExpression)
+            .isEqualTo("Apache-2.0 OR GPL-2.0-only")
     }
 
     // --- license lists without a built-in expression ---
@@ -2668,7 +2721,7 @@ class LicenseResolverResolveLicensesTest {
 
         // the BOM the plugin's own task writes tags nothing, so an entry with a tag of declared counts the same
         val lib = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
-            .getValue("org.locationtech.jts:jts-core")
+            .getValue(key("org.locationtech.jts:jts-core:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(KnownLicense.BSD_3_CLAUSE)
         assertThat(lib.declaredExpression).isEqualTo("EPL-2.0 OR BSD-3-Clause")
@@ -2680,7 +2733,7 @@ class LicenseResolverResolveLicensesTest {
     fun `accepts a declared license that a decision names by the id SPDX replaces it with`() {
         val bom = writeEntriesBom(idEntry("GPL-3.0"))
 
-        val lib = resolveDeciding(bom, decidingLib("GPL-3.0-only")).getValue("com.example:lib")
+        val lib = resolveDeciding(bom, decidingLib("GPL-3.0-only")).getValue(key("com.example:lib:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(DecidedLicense("GPL-3.0-only", null))
         assertThat(lib.declaredExpression).isNull()
@@ -2690,7 +2743,7 @@ class LicenseResolverResolveLicensesTest {
     fun `accepts a declared license that a decision names in another letter case, in that of the SPDX license list`() {
         val bom = writeEntriesBom(idEntry("gpl-3.0-ONLY"))
 
-        val lib = resolveDeciding(bom, decidingLib("Gpl-3.0-Only")).getValue("com.example:lib")
+        val lib = resolveDeciding(bom, decidingLib("Gpl-3.0-Only")).getValue(key("com.example:lib:1.0.0"))
 
         // the SBOM writes the id, and the CycloneDX schema takes SPDX ids in their own letter case only
         assertThat(lib.licenses).containsExactly(DecidedLicense("GPL-3.0-only", null))
@@ -2700,7 +2753,7 @@ class LicenseResolverResolveLicensesTest {
     fun `accepts a license reference for a module that declares no license`() {
         val bom = writeEntriesBom()
 
-        val lib = resolveDeciding(bom, decidingLib("LicenseRef-example")).getValue("com.example:lib")
+        val lib = resolveDeciding(bom, decidingLib("LicenseRef-example")).getValue(key("com.example:lib:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(DecidedLicense("LicenseRef-example", null))
     }
@@ -2711,7 +2764,7 @@ class LicenseResolverResolveLicensesTest {
         val url = "https://example.com/terms"
 
         val lib = resolveDeciding(bom, decidingLib("LicenseRef-example-commercial-1.0", url))
-            .getValue("com.example:lib")
+            .getValue(key("com.example:lib:1.0.0"))
 
         assertThat(lib.licenses)
             .containsExactly(DecidedLicense("LicenseRef-example-commercial-1.0", url))
@@ -2722,7 +2775,7 @@ class LicenseResolverResolveLicensesTest {
     fun `accepts a license that a declared expression repeats, as it satisfies every operand`() {
         val bom = writeEntriesBom(expressionEntry("MIT AND MIT"))
 
-        val lib = resolveDeciding(bom, decidingLib("MIT")).getValue("com.example:lib")
+        val lib = resolveDeciding(bom, decidingLib("MIT")).getValue(key("com.example:lib:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(DecidedLicense("MIT", null))
     }
@@ -2731,7 +2784,7 @@ class LicenseResolverResolveLicensesTest {
     fun `accepts a license that one alternative of a declared expression names, whatever the others join with AND`() {
         val bom = writeEntriesBom(expressionEntry("(MIT AND BSD-3-Clause) OR GPL-3.0-only"))
 
-        val lib = resolveDeciding(bom, decidingLib("GPL-3.0-only")).getValue("com.example:lib")
+        val lib = resolveDeciding(bom, decidingLib("GPL-3.0-only")).getValue(key("com.example:lib:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(DecidedLicense("GPL-3.0-only", null))
     }
@@ -2741,7 +2794,7 @@ class LicenseResolverResolveLicensesTest {
         val bom = writeEntriesBom(expressionEntry("MIT AND (Apache-2.0 OR MIT)"))
 
         // MIT is one of the ways the expression allows, as the approval reads it too
-        val lib = resolveDeciding(bom, decidingLib("MIT")).getValue("com.example:lib")
+        val lib = resolveDeciding(bom, decidingLib("MIT")).getValue(key("com.example:lib:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(DecidedLicense("MIT", null))
     }
@@ -2752,7 +2805,7 @@ class LicenseResolverResolveLicensesTest {
         val decision = LicenseDecision("BSD-3-Clause", "reviewed for this module")
 
         val lib = resolveDeciding(bom, "org.locationtech.jts:jts-core" to decision)
-            .getValue("org.locationtech.jts:jts-core")
+            .getValue(key("org.locationtech.jts:jts-core:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(DecidedLicense("BSD-3-Clause", null))
         assertThat(lib.declaredExpression).isNull()
@@ -2764,7 +2817,7 @@ class LicenseResolverResolveLicensesTest {
         val decision = LicenseDecision("CDDL-1.0", "reviewed for this module")
 
         val lib = resolveDeciding(bom, "javax.annotation:javax.annotation-api" to decision)
-            .getValue("javax.annotation:javax.annotation-api")
+            .getValue(key("javax.annotation:javax.annotation-api:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(DecidedLicense("CDDL-1.0", null))
     }
@@ -2773,7 +2826,7 @@ class LicenseResolverResolveLicensesTest {
     fun `applies a decision before a declared expression, naming one of its licenses`() {
         val bom = writeEntriesBom(expressionEntry("MIT OR GPL-3.0-only"))
 
-        val lib = resolveDeciding(bom, decidingLib("GPL-3.0-only")).getValue("com.example:lib")
+        val lib = resolveDeciding(bom, decidingLib("GPL-3.0-only")).getValue(key("com.example:lib:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(DecidedLicense("GPL-3.0-only", null))
         assertThat(lib.declaredExpression).isNull()
@@ -2784,7 +2837,7 @@ class LicenseResolverResolveLicensesTest {
         val bom = writeEntriesBom(idEntry("MIT"), idEntry("GPL-3.0"))
 
         // terms of our own replace the whole list, whatever it means
-        val lib = resolveDeciding(bom, decidingLib("LicenseRef-example")).getValue("com.example:lib")
+        val lib = resolveDeciding(bom, decidingLib("LicenseRef-example")).getValue(key("com.example:lib:1.0.0"))
 
         assertThat(lib.licenses).containsExactly(DecidedLicense("LicenseRef-example", null))
     }
@@ -2827,6 +2880,37 @@ class LicenseResolverResolveLicensesTest {
     }
 
     @Test
+    fun `fails for a decision keyed by the group and name of a scoped npm package, also when lenient`() {
+        val decision = LicenseDecision("LicenseRef-example", "reviewed for this package")
+
+        // the CycloneDX group and name of @dnd-kit/core; no Maven group starts with @
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                writeBom(NpmBomFixture.json()), setOf("@hivemq/"), emptySet(),
+                licenseDecisions = mapOf("@dnd-kit:core" to decision),
+                reportEveryUnusedDecision = false,
+            )
+        }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("License decision for '@dnd-kit:core'")
+            .hasMessageContaining("'@dnd-kit/core'")
+    }
+
+    @Test
+    fun `fails for a decision keyed with a dot in place of the colon, unless lenient in a build with bundled BOMs`() {
+        val bom = writeEntriesBom(idEntry("MIT"))
+        val decision = LicenseDecision("LicenseRef-example", "reviewed for this module")
+        val unused = "License decision for 'com.example.lib' matches no dependency whose license is checked ("
+
+        // read as a package name, which a lenient task skips in a BOM without npm packages if bundled BOMs may hold it
+        assertThatThrownBy { resolveDeciding(bom, "com.example.lib" to decision) }.hasMessageContaining(unused)
+        assertThatThrownBy { resolveDeciding(bom, "com.example.lib" to decision, lenient = true) }
+            .hasMessageContaining(unused)
+        assertThat(resolveDeciding(bom, "com.example.lib" to decision, lenient = true, bundledBomsDeclared = true).keys)
+            .containsExactly(key("com.example:lib:1.0.0"))
+    }
+
+    @Test
     fun `fails for a decision keyed with a version, naming the form of a module id`() {
         val bom = writeEntriesBom(idEntry("GPL-3.0"))
         val decision = LicenseDecision("LicenseRef-example", "reviewed for this module")
@@ -2835,7 +2919,7 @@ class LicenseResolverResolveLicensesTest {
             .isInstanceOf(IllegalStateException::class.java)
             .hasMessageContaining(
                 "License decision for 'com.example:lib:1.0.0' matches no dependency whose license is checked (a " +
-                    "module id is group:name, without a version)"
+                    "module id is group:name, or the package name of an npm package, without a version)"
             )
     }
 
@@ -3025,7 +3109,8 @@ class LicenseResolverResolveLicensesTest {
             .hasMessageContaining("1 license problem found")
             .hasMessageContaining(
                 "License decision for 'com.example:gone' matches no dependency whose license is checked (a module id " +
-                    "is group:name, without a version): remove it, or correct the id"
+                    "is group:name, or the package name of an npm package, without a version): remove it, or correct " +
+                    "the id"
             )
     }
 
@@ -3131,6 +3216,46 @@ class LicenseResolverResolveLicensesTest {
             .hasMessageContaining(
                 "License decision for 'com.example:lib' gives '$url' as its URL, which is not an absolute http or " +
                     "https URL"
+            )
+    }
+
+    @Test
+    fun `fails for an unused decision of a Java module in a BOM of npm packages alone, unless lenient`() {
+        val bom = writeBom(NpmBomFixture.json())
+        val decisions = mapOf("org.example:lib" to LicenseDecision("LicenseRef-example", "reviewed"))
+        val resolve = { strict: Boolean ->
+            LicenseResolver.resolveLicenses(
+                bom, setOf("@hivemq/"), emptySet(), licenseDecisions = decisions, reportEveryUnusedDecision = strict,
+            )
+        }
+
+        assertThatThrownBy { resolve(true) }.hasMessageContaining(
+            "License decision for 'org.example:lib' matches no dependency whose license is checked ("
+        )
+        assertThat(resolve(false).keys).contains(key("tslib:2.8.1"))
+    }
+
+    @Test
+    fun `fails for an unused decision of a Java module when lenient and a component is no npm package`() {
+        val bom = writeEntriesBom(idEntry("MIT"))
+        val decision = LicenseDecision("LicenseRef-example", "reviewed for this module")
+
+        assertThatThrownBy { resolveDeciding(bom, "com.example:gone" to decision, lenient = true) }
+            .hasMessageContaining(
+                "License decision for 'com.example:gone' matches no dependency whose license is checked ("
+            )
+    }
+
+    @Test
+    fun `fails for an unused decision of a Java module when lenient and the BOM has only a top-level component`() {
+        val bom = writeBom(
+            """{ "bomFormat": "CycloneDX", "specVersion": "1.6", "metadata": { "component": { "name": "app" } } }"""
+        )
+        val decision = LicenseDecision("LicenseRef-example", "reviewed for this module")
+
+        assertThatThrownBy { resolveDeciding(bom, "com.example:gone" to decision, lenient = true) }
+            .hasMessageContaining(
+                "License decision for 'com.example:gone' matches no dependency whose license is checked ("
             )
     }
 
@@ -3296,7 +3421,7 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
 
         assertThat(result).hasSize(1)
-        assertThat(result["com.example:partial-lib"]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
+        assertThat(result[key("com.example:partial-lib:1.0.0")]!!.licenses).containsExactly(KnownLicense.APACHE_2_0)
     }
 
     @Test
@@ -3360,6 +3485,20 @@ class LicenseResolverResolveLicensesTest {
             )
         }.isInstanceOf(IllegalStateException::class.java)
             .hasMessageContaining("1 license problem found in '${bom.absolutePath}' (restored from the build cache):")
+    }
+
+    @Test
+    fun `does not ask for the origin of a frontend's BOM or of pnpm's license list when every license resolves`() {
+        val licenseList = """{ "MIT": [ { "name": "react", "versions": ["18.2.0"], "license": "MIT" } ] }"""
+
+        for (content in listOf(NpmBomFixture.json(), licenseList)) {
+            val result = LicenseResolver.resolveLicenses(
+                writeBom(content), setOf("@hivemq/"), emptySet(),
+                dependencyLicenseOrigin = { error("the origin must not be asked for when nothing fails") },
+            )
+
+            assertThat(result).isNotEmpty()
+        }
     }
 
     @Test
@@ -3435,9 +3574,9 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(report, emptySet(), emptySet())
 
         assertThat(result).hasSize(2)
-        assertThat(result["react"]!!.coordinates.version).isEqualTo("18.2.0")
-        assertThat(result["react"]!!.licenses.single().id).isEqualTo("MIT")
-        assertThat(result["lru-cache"]!!.licenses.single().id).isEqualTo("ISC")
+        assertThat(result[key("react:18.2.0")]!!.coordinates.version).isEqualTo("18.2.0")
+        assertThat(result[key("react:18.2.0")]!!.licenses.single().id).isEqualTo("MIT")
+        assertThat(result[key("lru-cache:10.2.0")]!!.licenses.single().id).isEqualTo("ISC")
     }
 
     @Test
@@ -3463,10 +3602,31 @@ class LicenseResolverResolveLicensesTest {
             ),
         )
 
-        assertThat(result.getValue("gpl-pkg").licenses)
+        assertThat(result.getValue(key("gpl-pkg:1.0.0")).licenses)
             .containsExactly(DecidedLicense("GPL-3.0-only", null))
-        assertThat(result.getValue("closed-pkg").licenses)
+        assertThat(result.getValue(key("closed-pkg:2.0.0")).licenses)
             .containsExactly(DecidedLicense("LicenseRef-closed", "https://example.com/terms"))
+    }
+
+    @Test
+    fun `pnpm applies a decision to every version of a package`() {
+        val report = writeBom(
+            """
+            {
+              "GPL-3.0": [
+                { "name": "gpl-pkg", "versions": ["1.0.0", "2.0.0"], "license": "GPL-3.0" }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        val result = LicenseResolver.resolveLicenses(
+            report, emptySet(), emptySet(),
+            licenseDecisions = mapOf("gpl-pkg" to LicenseDecision("GPL-3.0-only", "reviewed for this package")),
+        )
+
+        assertThat(result.keys).containsExactly(key("gpl-pkg:1.0.0"), key("gpl-pkg:2.0.0"))
+        assertThat(result.values.map { it.licenses.single() }).containsOnly(DecidedLicense("GPL-3.0-only", null))
     }
 
     @ParameterizedTest
@@ -3594,6 +3754,45 @@ class LicenseResolverResolveLicensesTest {
     }
 
     @Test
+    fun `pnpm fails for an unused decision of a Java module unless lenient, and of a package also when lenient`() {
+        val report = writeBom("""{ "MIT": [ { "name": "react", "versions": ["18.2.0"], "license": "MIT" } ] }""")
+        val resolve = { moduleId: String, strict: Boolean ->
+            LicenseResolver.resolveLicenses(
+                report, emptySet(), emptySet(),
+                licenseDecisions = mapOf(moduleId to LicenseDecision("LicenseRef-example", "reviewed")),
+                reportEveryUnusedDecision = strict, buildDeclaresBundledBoms = true,
+            )
+        }
+        val unused = { moduleId: String -> "License decision for '$moduleId' matches no dependency whose license is" }
+
+        // the list holds npm packages alone, like a BOM of a frontend
+        assertThatThrownBy { resolve("org.example:lib", true) }.hasMessageContaining(unused("org.example:lib"))
+        assertThat(resolve("org.example:lib", false).keys).containsExactly(key("react:18.2.0"))
+        assertThatThrownBy { resolve("gone-pkg", false) }.hasMessageContaining(unused("gone-pkg"))
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+        strings = [
+            "", "null", "[]", """{ "spdxVersion": "SPDX-2.3", "packages": [ { "name": "react" } ] }""",
+            """{ "MIT": [ { "versions": ["18.2.0"], "license": "MIT" } ] }""",
+            """{ "MIT": [ { "name": "react", "license": "MIT" } ] }""",
+            """{ "MIT": [ { "name": "react", "versions": [], "license": "MIT" } ] }""",
+            """{ "MIT": [ { "name": "react", "versions": "18.2.0", "license": "MIT" } ] }""",
+            """{ "MIT": [ { "name": "react", "versions": [18], "license": "MIT" } ] }""",
+        ]
+    )
+    fun `pnpm fails on input that is neither its license list nor a CycloneDX BOM, naming the file`(content: String) {
+        val file = writeBom(content)
+        val notices = mutableListOf<String>()
+
+        assertThatThrownBy { LicenseResolver.resolveLicenses(file, emptySet(), emptySet(), notice = notices::add) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("'${file.absolutePath}' is neither a CycloneDX BOM nor pnpm's license list")
+        assertThat(notices).isEmpty()
+    }
+
+    @Test
     fun `pnpm leaves the packages of an own scope out, license or not`() {
         // internal frontend packages declare licenses, so a license is no sign of a public package here
         val report = writeBom(
@@ -3612,7 +3811,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(report, setOf("@example/"), emptySet())
 
-        assertThat(result).containsOnlyKeys("react")
+        assertThat(result).containsOnlyKeys(key("react:18.2.0"))
     }
 
     @Test
@@ -3629,7 +3828,25 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(report, setOf("@example/"), setOf("@example/public-widget"))
 
-        assertThat(result).containsOnlyKeys("@example/public-widget")
+        assertThat(result).containsOnlyKeys(key("@example/public-widget:1.0.0"))
+    }
+
+    @Test
+    fun `pnpm lists every version of a package`() {
+        val report = writeBom(
+            """
+            {
+              "MIT": [
+                { "name": "react-is", "versions": ["16.13.1", "18.3.1"], "license": "MIT" }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        val result = LicenseResolver.resolveLicenses(report, emptySet(), emptySet())
+
+        assertThat(result.keys).containsExactly(key("react-is:16.13.1"), key("react-is:18.3.1"))
+        assertThat(result.values.map { it.licenses.single().id }).containsExactly("MIT", "MIT")
     }
 
     @Test
@@ -3647,7 +3864,7 @@ class LicenseResolverResolveLicensesTest {
         val result = LicenseResolver.resolveLicenses(report, emptySet(), emptySet())
 
         assertThat(result).hasSize(1)
-        assertThat(result["some-pkg"]!!.licenses).containsExactly(KnownLicense.APACHE_2_0, KnownLicense.MIT)
+        assertThat(result[key("some-pkg:1.0.0")]!!.licenses).containsExactly(KnownLicense.APACHE_2_0, KnownLicense.MIT)
     }
 
     @Test
@@ -3682,7 +3899,7 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(report, emptySet(), emptySet())
 
-        assertThat(result["free-pkg"]!!.licenses).containsExactly(KnownLicense.PUBLIC_DOMAIN)
+        assertThat(result[key("free-pkg:1.0.0")]!!.licenses).containsExactly(KnownLicense.PUBLIC_DOMAIN)
     }
 
     @Test
@@ -3700,8 +3917,9 @@ class LicenseResolverResolveLicensesTest {
 
         val result = LicenseResolver.resolveLicenses(report, emptySet(), emptySet())
 
-        assertThat(result["free-pkg"]!!.licenses).containsExactly(KnownLicense.PUBLIC_DOMAIN)
-        assertThat(result["other-pkg"]!!.licenses).containsExactly(KnownLicense.MIT, KnownLicense.PUBLIC_DOMAIN)
+        assertThat(result[key("free-pkg:1.0.0")]!!.licenses).containsExactly(KnownLicense.PUBLIC_DOMAIN)
+        assertThat(result[key("other-pkg:1.0.0")]!!.licenses)
+            .containsExactly(KnownLicense.MIT, KnownLicense.PUBLIC_DOMAIN)
     }
 
     @Test
@@ -3784,7 +4002,7 @@ class LicenseResolverResolveLicensesTest {
         )
 
         assertThat(result).hasSize(1)
-        assertThat(result["mystery-pkg"]!!.licenses.single().id).isEqualTo("MIT")
+        assertThat(result[key("mystery-pkg:2.0.0")]!!.licenses.single().id).isEqualTo("MIT")
     }
 
     @Test
@@ -3830,5 +4048,429 @@ class LicenseResolverResolveLicensesTest {
             LicenseResolver.resolveLicenses(report, emptySet(), emptySet())
         }.isInstanceOf(IllegalStateException::class.java)
             .hasMessageContaining("License not on the approved list for 'odd-pkg:1.0.0': bomFormat")
+    }
+
+    @Test
+    fun `pnpm reads an empty object as a license list without packages`() {
+        assertThat(LicenseResolver.resolveLicenses(writeBom("{}"), emptySet(), emptySet())).isEmpty()
+    }
+
+    @Test
+    fun `pnpm tells that its license list is superseded`() {
+        val report = writeBom("""{ "MIT": [ { "name": "react", "versions": ["18.2.0"], "license": "MIT" } ] }""")
+        val notices = mutableListOf<String>()
+
+        LicenseResolver.resolveLicenses(report, emptySet(), emptySet(), notice = notices::add)
+
+        assertThat(notices.single()).contains("pnpm's license list").contains(NpmBoms.COMMAND)
+    }
+
+    // --- npm packages in a CycloneDX BOM ---
+
+    /** A jar's BOM with one Maven library and a top-level component with a bom-ref, which bundled BOMs join. */
+    private fun writeJarBom() = writeBom(
+        """
+        {
+          "bomFormat": "CycloneDX",
+          "specVersion": "1.6",
+          "metadata": { "component": { "name": "app", "bom-ref": "app" } },
+          "components": [
+            { "group": "org.example", "name": "lib", "version": "1.0", "bom-ref": "lib",
+              "licenses": [ { "license": { "id": "Apache-2.0" } } ] }
+          ],
+          "dependencies": [ { "ref": "app", "dependsOn": [ "lib" ] }, { "ref": "lib", "dependsOn": [] } ]
+        }
+        """.trimIndent()
+    )
+
+    /** Writes the frontend BOM that `pnpm sbom` would, to `frontend.cdx.json`, with [json] as its content. */
+    private fun writeBundled(json: String = NpmBomFixture.json()) =
+        tempDir.resolve("frontend.cdx.json").apply { writeText(json) }
+
+    @Test
+    fun `npm applies an override to a package by name`() {
+        val result = LicenseResolver.resolveLicenses(
+            writeBom(NpmBomFixture.json(tslibLicense = null)), setOf("@hivemq/"), emptySet(),
+            overriddenLicenses = mapOf("tslib" to "MIT"),
+        )
+
+        assertThat(result.getValue(key("tslib:2.8.1")).licenses).containsExactly(KnownLicense.MIT)
+    }
+
+    @Test
+    fun `npm checks a joined BOM like a file, its spec version and the shape of a frontend's BOM`() {
+        val old = writeBom("""{ "bomFormat": "CycloneDX", "specVersion": "1.2", "components": [] }""")
+        val withoutTopEntry = NpmBomFixture.json().replace(""""ref": "${NpmBomFixture.ROOT}"""", """"ref": "other"""")
+        val frontend = writeBundled(withoutTopEntry)
+        val resolveJoined = { file: File ->
+            val joined = ObjectMapper().readTree(file) as ObjectNode
+            LicenseResolver.resolveJoinedLicenses(joined, LicenseResolver.Settings(file, setOf("@hivemq/"), emptySet()))
+        }
+
+        assertThatThrownBy { resolveJoined(old) }
+            .hasMessageContaining("declares CycloneDX specVersion 1.2, which has no component properties")
+        assertThatThrownBy { resolveJoined(frontend) }
+            .hasMessageContaining("has no dependency entry for its top-level component '${NpmBomFixture.ROOT}'")
+    }
+
+    @Test
+    fun `npm does not report a decision on a package as unused when lenient in a build with bundled BOMs`() {
+        // the decision serves a bundled frontend, which a task that bundledBoms does not reach never reads
+        val result = LicenseResolver.resolveLicenses(
+            writeJarBom(), setOf("@hivemq/"), emptySet(),
+            licenseDecisions = mapOf("tslib" to LicenseDecision("LicenseRef-example", "reviewed for the frontend")),
+            reportEveryUnusedDecision = false,
+            buildDeclaresBundledBoms = true,
+        )
+
+        assertThat(result.keys).containsExactly(key("org.example:lib:1.0"))
+    }
+
+    @Test
+    fun `npm fails for a decision on a package a bundled BOM does not list, also when lenient`() {
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                writeJarBom(), setOf("@hivemq/"), emptySet(),
+                licenseDecisions = mapOf("left-pad" to LicenseDecision("LicenseRef-example", "reviewed")),
+                bundledBomFiles = listOf(writeBundled()),
+                reportEveryUnusedDecision = false,
+            )
+        }.hasMessageContaining("License decision for 'left-pad' matches no dependency whose license is checked (")
+    }
+
+    @Test
+    fun `npm fails for a decision on a package a frontend's BOM without packages does not list, also when lenient`() {
+        val frontend = "pkg:npm/frontend@1.0.0"
+        val bom = writeBom(
+            """
+            {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.6",
+              "metadata": { "component": { "name": "frontend", "version": "1.0.0", "bom-ref": "$frontend",
+                "purl": "$frontend" } },
+              "dependencies": [ { "ref": "$frontend", "dependsOn": [] } ]
+            }
+            """.trimIndent()
+        )
+
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                bom, setOf("@hivemq/"), emptySet(),
+                licenseDecisions = mapOf("left-pad" to LicenseDecision("LicenseRef-example", "reviewed")),
+                reportEveryUnusedDecision = false,
+            )
+        }.hasMessageContaining("License decision for 'left-pad' matches no dependency whose license is checked (")
+    }
+
+    @Test
+    fun `npm fails for a package without a license, naming it by package name`() {
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                writeBom(NpmBomFixture.json(tslibLicense = null)), setOf("@hivemq/"), emptySet(),
+            )
+        }.hasMessageContaining("No license found for 'tslib:2.8.1'")
+    }
+
+    @Test
+    fun `npm fails for an unused decision on a package when lenient in a build that declares no bundled BOMs`() {
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                writeJarBom(), setOf("@hivemq/"), emptySet(),
+                licenseDecisions = mapOf("tslib" to LicenseDecision("LicenseRef-example", "reviewed for the frontend")),
+                reportEveryUnusedDecision = false,
+            )
+        }.hasMessageContaining("License decision for 'tslib' matches no dependency whose license is checked (")
+    }
+
+    @Test
+    fun `npm fails on a package and a component of another kind with the same coordinates, naming both`() {
+        val bom = writeBom(
+            """
+            {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.6",
+              "components": [
+                { "group": "", "name": "foo", "version": "1.0.0", "purl": "pkg:maven/foo@1.0.0",
+                  "bom-ref": "pkg:maven/foo@1.0.0", "licenses": [ { "license": { "id": "MIT" } } ] },
+                { "name": "foo", "version": "1.0.0", "purl": "pkg:npm/foo@1.0.0", "bom-ref": "pkg:npm/foo@1.0.0",
+                  "licenses": [ { "license": { "id": "MIT" } } ] }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        assertThatThrownBy { LicenseResolver.resolveLicenses(bom, emptySet(), emptySet()) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("'foo:1.0.0'")
+            .hasMessageContaining("pkg:maven/foo@1.0.0")
+            .hasMessageContaining("pkg:npm/foo@1.0.0")
+    }
+
+    @Test
+    fun `npm fails on a package and a component of another kind without a group under its name, naming both`() {
+        val bom = writeBom(
+            """
+            {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.6",
+              "components": [
+                { "name": "foo", "version": "1.0.0", "purl": "pkg:npm/foo@1.0.0", "bom-ref": "pkg:npm/foo@1.0.0",
+                  "licenses": [ { "license": { "id": "MIT" } } ] },
+                { "name": "foo", "version": "1.0.0", "purl": "pkg:generic/foo@1.0.0",
+                  "bom-ref": "pkg:generic/foo@1.0.0" }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        assertThatThrownBy { LicenseResolver.resolveLicenses(bom, emptySet(), emptySet()) }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining("'foo:1.0.0'")
+            .hasMessageContaining("pkg:npm/foo@1.0.0")
+            .hasMessageContaining("pkg:generic/foo@1.0.0")
+    }
+
+    @Test
+    fun `npm fails on a package and a provided component of another kind with the same coordinates, naming both`() {
+        val bom = writeBom(
+            """
+            {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.6",
+              "metadata": { "component": { "name": "app", "bom-ref": "app" } },
+              "components": [
+                { "group": "", "name": "foo", "version": "1.0.0", "purl": "pkg:maven/foo@1.0.0",
+                  "bom-ref": "pkg:maven/foo@1.0.0", "licenses": [ { "license": { "id": "MIT" } } ] },
+                { "name": "foo", "version": "1.0.0", "purl": "pkg:npm/foo@1.0.0", "bom-ref": "pkg:npm/foo@1.0.0",
+                  "licenses": [ { "license": { "id": "MIT" } } ] }
+              ],
+              "dependencies": [
+                { "ref": "app", "dependsOn": [ "pkg:maven/foo@1.0.0", "pkg:npm/foo@1.0.0" ] },
+                { "ref": "pkg:maven/foo@1.0.0", "dependsOn": [] },
+                { "ref": "pkg:npm/foo@1.0.0", "dependsOn": [] }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        // the license tasks drop the provided module, which the SBOM keeps as identified under the same key
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(bom, emptySet(), emptySet(), providedModules = setOf(":foo"))
+        }
+            .isInstanceOf(IllegalStateException::class.java)
+            .hasMessageContaining(
+                "'foo:1.0.0' names both the npm package 'pkg:npm/foo@1.0.0' and 'pkg:maven/foo@1.0.0'"
+            )
+    }
+
+    @Test
+    fun `npm fails on a pnpm BOM written without --prod, naming the file alone`() {
+        val bom = writeBom(NpmBomFixture.json(tslibDevelopmentOnly = true))
+
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                bom, setOf("@hivemq/"), emptySet(), bundledBomFiles = listOf(writeBundled()),
+            )
+        }
+            .hasMessageStartingWith("The BOM '${bom.absolutePath}' lists a package")
+            .hasMessageContaining("written without --prod")
+            .hasMessageContaining(NpmBoms.COMMAND)
+            .hasMessageNotContaining("with the bundled")
+    }
+
+    @Test
+    fun `npm fails on an unapproved license in a bundled BOM, naming the bundled BOM`() {
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                writeJarBom(), setOf("@hivemq/"), emptySet(),
+                bundledBomFiles = listOf(writeBundled(NpmBomFixture.json(tslibLicense = "FSL-1.1-MIT"))),
+            )
+        }
+            .hasMessageContaining("License not on the approved list for 'tslib:2.8.1'")
+            .hasMessageContaining("frontend.cdx.json")
+    }
+
+    @Test
+    fun `npm fails on bundled BOMs next to pnpm's license list`() {
+        val report = writeBom("""{ "MIT": [ { "name": "react", "versions": ["18.2.0"], "license": "MIT" } ] }""")
+
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(report, emptySet(), emptySet(), bundledBomFiles = listOf(writeBundled()))
+        }
+            .hasMessageContaining("pnpm's license list")
+            .hasMessageContaining("Bundled BOMs join a CycloneDX BOM, but ")
+            .hasMessageContaining("frontend.cdx.json")
+            // the file the guard names is the main one alone, the bundled ones follow separately
+            .hasMessageNotContaining("with the bundled")
+    }
+
+    @Test
+    fun `npm leaves out an own package whatever it declares`() {
+        val result = LicenseResolver.resolveLicenses(writeBom(NpmBomFixture.json()), setOf("@hivemq/"), emptySet())
+
+        // ui-theme declares Apache-2.0 and ui-library nothing; both are internal, neither fails
+        assertThat(result.keys).containsExactly(
+            key("@dnd-kit/core:6.3.1"), key("react-is:16.13.1"), key("react-is:18.3.1"), key("tslib:2.8.1"),
+        )
+    }
+
+    @Test
+    fun `npm lists an own package that allowedArtifacts names`() {
+        val result = LicenseResolver.resolveLicenses(
+            writeBom(NpmBomFixture.json()), setOf("@hivemq/"), setOf("@hivemq/ui-theme"),
+        )
+
+        assertThat(result.getValue(key("@hivemq/ui-theme:1.4.6")).licenses).containsExactly(KnownLicense.APACHE_2_0)
+    }
+
+    @Test
+    fun `npm names several bundled BOMs in the header of a failure`() {
+        val other = tempDir.resolve("other.cdx.json").apply {
+            writeText(
+                """
+                {
+                  "bomFormat": "CycloneDX",
+                  "specVersion": "1.6",
+                  "metadata": { "component": { "name": "other-frontend", "version": "1.0.0",
+                    "bom-ref": "pkg:npm/other-frontend@1.0.0", "purl": "pkg:npm/other-frontend@1.0.0" } },
+                  "components": [
+                    { "name": "left-pad", "version": "1.3.0", "bom-ref": "pkg:npm/left-pad@1.3.0",
+                      "purl": "pkg:npm/left-pad@1.3.0", "licenses": [ { "license": { "id": "FSL-1.1-MIT" } } ] }
+                  ],
+                  "dependencies": [
+                    { "ref": "pkg:npm/other-frontend@1.0.0", "dependsOn": [ "pkg:npm/left-pad@1.3.0" ] },
+                    { "ref": "pkg:npm/left-pad@1.3.0", "dependsOn": [] }
+                  ]
+                }
+                """.trimIndent()
+            )
+        }
+
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                writeJarBom(), setOf("@hivemq/"), emptySet(), bundledBomFiles = listOf(writeBundled(), other),
+            )
+        }
+            .hasMessageContaining("with the bundled BOMs ")
+            .hasMessageContaining("frontend.cdx.json', '")
+            .hasMessageContaining("other.cdx.json'")
+    }
+
+    @Test
+    fun `npm names the main file alone when its spec version is too old for a bundled BOM`() {
+        val jar = writeBom(
+            """{ "bomFormat": "CycloneDX", "specVersion": "1.2", "components": [], "dependencies": [] }"""
+        )
+
+        assertThatThrownBy {
+            LicenseResolver.resolveLicenses(
+                jar, setOf("@hivemq/"), emptySet(), bundledBomFiles = listOf(writeBundled()),
+            )
+        }
+            .hasMessageContaining("declares CycloneDX specVersion 1.2")
+            .hasMessageContaining("bom.json'")
+            .hasMessageNotContaining("with the bundled")
+    }
+
+    @Test
+    fun `npm resolves a joined BOM on a copy, leaving the tree it gets as it is`() {
+        val file = writeJarBom()
+        val bundled = listOf(writeBundled())
+        val joined = (ObjectMapper().readTree(file) as ObjectNode).also { NpmBoms.joinFiles(it, bundled) }
+        val before = joined.deepCopy()
+
+        val result = LicenseResolver.resolveJoinedLicenses(
+            joined, LicenseResolver.Settings(file, setOf("@hivemq/"), emptySet(), bundledBomFiles = bundled),
+        )
+
+        // the resolver leaves the internal @hivemq/ packages out of what it reads
+        assertThat(result.keys).contains(key("tslib:2.8.1")).doesNotContain(key("@hivemq/ui-theme:1.4.6"))
+        assertThat(joined).isEqualTo(before)
+    }
+
+    @Test
+    fun `npm resolves the packages of a bundled BOM next to the jar's`() {
+        val result = LicenseResolver.resolveLicenses(
+            writeJarBom(), setOf("@hivemq/"), emptySet(), bundledBomFiles = listOf(writeBundled()),
+        )
+
+        assertThat(result.keys).containsExactly(
+            key("@dnd-kit/core:6.3.1"), key("org.example:lib:1.0"), key("react-is:16.13.1"), key("react-is:18.3.1"),
+            key("tslib:2.8.1"),
+        )
+    }
+
+    // --- versions ---
+
+    @Test
+    fun `a decision covers every version of its module`() {
+        val bom = writeBom(
+            """
+            {
+              "components": [
+                { "group": "com.example", "name": "lib", "version": "1.0.0",
+                  "licenses": [ { "license": { "id": "GPL-3.0-only" } } ] },
+                { "group": "com.example", "name": "lib", "version": "2.0.0",
+                  "licenses": [ { "license": { "id": "GPL-3.0-only" } } ] }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        val result = LicenseResolver.resolveLicenses(
+            bom, defaultIgnoredPrefixes, defaultAllowedArtifacts,
+            licenseDecisions = mapOf("com.example:lib" to LicenseDecision("GPL-3.0-only", "reviewed")),
+        )
+
+        assertThat(result.keys).containsExactly(key("com.example:lib:1.0.0"), key("com.example:lib:2.0.0"))
+        assertThat(result.values.map { it.licenses.single() })
+            .containsOnly(DecidedLicense("GPL-3.0-only", null))
+    }
+
+    @Test
+    fun `lists every version of a module the BOM holds`() {
+        val bom = writeBom(
+            """
+            {
+              "components": [
+                { "group": "com.example", "name": "lib", "version": "1.0.0",
+                  "licenses": [ { "license": { "id": "MIT" } } ] },
+                { "group": "com.example", "name": "lib", "version": "2.0.0",
+                  "licenses": [ { "license": { "id": "Apache-2.0" } } ] }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
+
+        assertThat(result.getValue(key("com.example:lib:1.0.0")).licenses).containsExactly(KnownLicense.MIT)
+        assertThat(result.getValue(key("com.example:lib:2.0.0")).licenses).containsExactly(KnownLicense.APACHE_2_0)
+    }
+
+    @Test
+    fun `orders the result by module id, then version`() {
+        val bom = writeBom(
+            """
+            {
+              "components": [
+                { "group": "com.example", "name": "lib-extra", "version": "1.0.0",
+                  "licenses": [ { "license": { "id": "MIT" } } ] },
+                { "group": "com.example", "name": "lib", "version": "2.0.0",
+                  "licenses": [ { "license": { "id": "MIT" } } ] },
+                { "group": "com.example", "name": "lib", "version": "1.0.0",
+                  "licenses": [ { "license": { "id": "MIT" } } ] }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        val result = LicenseResolver.resolveLicenses(bom, defaultIgnoredPrefixes, defaultAllowedArtifacts)
+
+        // by module id first, so a module listed once keeps the place it had in the report
+        assertThat(result.keys)
+            .containsExactly(
+                key("com.example:lib:1.0.0"), key("com.example:lib:2.0.0"), key("com.example:lib-extra:1.0.0"),
+            )
     }
 }

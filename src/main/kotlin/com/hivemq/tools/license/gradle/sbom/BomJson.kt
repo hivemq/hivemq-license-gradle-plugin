@@ -29,9 +29,10 @@ internal object BomJson {
 
     /**
      * Throws [SbomException] when [bom] is not JSON, has anything but white space after its value, its root is not
-     * an object or its `metadata` is not an object, which the enricher and the normalizer both write to.
+     * an object or its `metadata` is not an object, which the enricher and the normalizer both write to. The messages
+     * start with [subject], or with [possessive] for the metadata, so that a caller can name the file it reads.
      */
-    fun read(bom: ByteArray): ObjectNode {
+    fun read(bom: ByteArray, subject: String = "The BOM", possessive: String = "$subject's"): ObjectNode {
         val root = try {
             mapper.readTree(bom)
         } catch (e: JsonProcessingException) {
@@ -41,11 +42,13 @@ internal object BomJson {
                 is MismatchedInputException -> "has content after its JSON value"
                 else -> "is not valid JSON: ${e.originalMessage}"
             }
-            throw SbomException("The BOM $problem$location")
+            throw SbomException("$subject $problem$location")
         }
-        if (root !is ObjectNode) throw SbomException("The BOM is not a JSON object")
+        if (root !is ObjectNode) throw SbomException("$subject is not a JSON object")
         val metadata = root.get("metadata")
-        if (metadata != null && metadata !is ObjectNode) throw SbomException("The BOM's metadata is not a JSON object")
+        if (metadata != null && metadata !is ObjectNode) {
+            throw SbomException("$possessive metadata is not a JSON object")
+        }
         return root
     }
 }

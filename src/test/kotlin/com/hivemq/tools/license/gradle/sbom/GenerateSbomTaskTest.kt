@@ -16,6 +16,7 @@
 package com.hivemq.tools.license.gradle.sbom
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.hivemq.tools.license.gradle.NpmBomFixture
 import org.assertj.core.api.Assertions.assertThat
 import org.gradle.testkit.runner.GradleRunner
 import org.gradle.testkit.runner.TaskOutcome
@@ -252,6 +253,24 @@ class GenerateSbomTaskTest {
     }
 
     @Test
+    fun `fails naming the BOM file when it has no dependency entry for its top-level component and bundles a BOM`() {
+        setup()
+        projectDir.resolve("bom.json").writeText(
+            projectDir.resolve("bom.json").readText()
+                .replace(""""component": { "name": "app" }""", """"component": { "name": "app", "bom-ref": "app" }""")
+        )
+        projectDir.resolve("frontend.cdx.json").writeText(NpmBomFixture.json())
+        projectDir.resolve("build.gradle.kts").appendText(
+            "\n" + """tasks.named<GenerateSbomTask>("sbomFromFile") { bundledBoms.from("frontend.cdx.json") }"""
+        )
+
+        val result = gradleRunner().buildAndFail()
+
+        assertThat(result.output)
+            .contains("bom.json': The BOM has no dependency entry for its top-level component 'app'")
+    }
+
+    @Test
     fun `fails naming the BOM file when it has no dependency graph and modules are provided`() {
         setup()
         val provided = """{ "group": "org.example", "name": "provided", "version": "1.0", """ +
@@ -275,6 +294,35 @@ class GenerateSbomTaskTest {
         assertThat(result.task(":sbomFromFile")?.outcome).isEqualTo(TaskOutcome.FAILED)
         assertThat(result.output)
             .contains("Cannot write an SBOM from '")
+            .contains("bom.json': The BOM has no dependency graph, needed to identify the modules the host provides")
+    }
+
+    @Test
+    fun `fails naming the BOM file when it has no dependency graph, modules are provided and a BOM is bundled`() {
+        setup()
+        val provided = """{ "group": "org.example", "name": "provided", "version": "1.0", """ +
+            """"purl": "pkg:maven/org.example/provided@1.0?type=jar" },"""
+        projectDir.resolve("bom.json").writeText(
+            projectDir.resolve("bom.json").readText()
+                .replace(""""components": [""", """"components": [ $provided""")
+                .replace(Regex(""",\s*"dependencies": \[.*]"""), "")
+                .replace(""""component": { "name": "app" }""", """"component": { "name": "app", "bom-ref": "app" }""")
+        )
+        projectDir.resolve("frontend.cdx.json").writeText(NpmBomFixture.json())
+        projectDir.resolve("build.gradle.kts").appendText(
+            "\n" + """
+            tasks.named<GenerateSbomTask>("sbomFromFile") {
+                providedModules.set(setOf("org.example:provided"))
+                ignoredGroupPrefixes.set(setOf("com.hivemq", "@hivemq/"))
+                bundledBoms.from("frontend.cdx.json")
+            }
+            """.trimIndent()
+        )
+
+        val result = gradleRunner().buildAndFail()
+
+        // checked before the join, whose own message would not say why the provided modules need the graph
+        assertThat(result.output)
             .contains("bom.json': The BOM has no dependency graph, needed to identify the modules the host provides")
     }
 
@@ -397,6 +445,24 @@ class GenerateSbomTaskTest {
                 "bom.json': The BOM declares CycloneDX specVersion 1.5, but the manufacturer, license " +
                     "acknowledgement and source-distribution fields need ${SbomEnricher.MINIMUM_SPEC_VERSION} or later"
             )
+    }
+
+    @Test
+    fun `fails naming the BOM file when the BOM declares a spec version before the minimum and bundles a BOM`() {
+        setup()
+        projectDir.resolve("bom.json").writeText(
+            projectDir.resolve("bom.json").readText().replace(""""specVersion": "1.6"""", """"specVersion": "1.5"""")
+        )
+        projectDir.resolve("frontend.cdx.json").writeText(NpmBomFixture.json())
+        projectDir.resolve("build.gradle.kts").appendText(
+            "\n" + """tasks.named<GenerateSbomTask>("sbomFromFile") { bundledBoms.from("frontend.cdx.json") }"""
+        )
+
+        val result = gradleRunner().buildAndFail()
+
+        assertThat(result.output)
+            .contains("bom.json': The BOM declares CycloneDX specVersion 1.5, but the manufacturer, license ")
+            .doesNotContain("--sbom-spec-version 1.5")
     }
 
     @Test

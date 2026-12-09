@@ -67,14 +67,14 @@ internal sealed interface ConcludedLicense {
         }
 
         /**
-         * The concluded license of each component of [root], by the `group:name:version` that [SbomDetails] keys it
-         * by: what [of] gives for the version of each module in [resolved], the one the license tasks resolve, and the
-         * [Decided] license for every other version of a module that a license decision covers, as the license tasks
-         * check a decision against every version they read. A component whose bom-ref is in [identifiedRefs] gets a
-         * conclusion only when its exact version is in [resolved]: the license tasks read a provided module only when
-         * it is public, and [resolved] holds one version per module, so nothing here shows that any other version was
-         * checked. Any other license is concluded for the resolved version alone, since another version may declare
-         * something else.
+         * The concluded license of each component of [root], by the `group:name:version` (`name:version` for an npm
+         * package) that [SbomDetails] keys it by: what [of] gives for the version of each module in [resolved], the
+         * one the license tasks resolve, and the [Decided] license for every other version of a module that a license
+         * decision covers, as the license tasks check a decision against every version they read. A component whose
+         * bom-ref is in [identifiedRefs] gets a conclusion only when its exact version is in [resolved]: the license
+         * tasks read a provided module only when it is public, and [resolved] holds the versions the license tasks
+         * read, so nothing here shows that any other version was checked. Any other license is concluded for the
+         * resolved version alone, since another version may declare something else.
          */
         fun forComponents(
             resolved: Collection<ResolvedDependency>,

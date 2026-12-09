@@ -30,6 +30,14 @@ abstract class CheckApprovedLicensesTask : LicenseResolvingTask() {
         outputs.upToDateWhen { false }
     }
 
+    /**
+     * True: the plugin's `checkApprovedLicenses` reads the jar's BOM and every bundled BOM, which covers every decision
+     * the extension holds, since a decision on a package of a frontend shipped as a folder goes on that frontend's own
+     * tasks; a check task a build script registers is strict as well. See
+     * [LicenseResolvingTask.reportsEveryUnusedDecision].
+     */
+    override fun reportsEveryUnusedDecision(): Boolean = true
+
     @TaskAction
     protected fun run() {
         val entries = resolveLicenses()
