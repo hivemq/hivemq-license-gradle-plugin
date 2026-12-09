@@ -233,22 +233,28 @@ class HivemqLicensePluginTest {
     }
 
     @Test
-    fun `decide adds a license decision that the license tasks and every SBOM task get`() {
+    fun `decide and overriddenLicenses reach the license tasks and every SBOM task but a frontend folder's`() {
         setup(
             """
             hivemqLicense {
                 decide("org.example:lib", "LicenseRef-example", "commercial license", "https://example.com/terms")
                 decide("org.example:other", "GPL-3.0-only", "reviewed for this module")
+                overriddenLicenses.put("org.example:third", "MIT")
             }
             tasks.register<com.hivemq.tools.license.gradle.sbom.GenerateSbomTask>("generateOtherSbom")
+            tasks.register<com.hivemq.tools.license.gradle.sbom.GenerateSbomTask>("generateFolderSbom") {
+                componentName.set("app-frontend")
+            }
             tasks.register("printDecisions") {
                 doLast {
                     val type = com.hivemq.tools.license.gradle.LicenseResolvingTask::class.java
                     println("extension=" + hivemqLicense.licenseDecisions.get())
                     for (name in listOf(
-                        "checkApprovedLicenses", "updateThirdPartyLicenses", "generateSbom", "generateOtherSbom"
+                        "checkApprovedLicenses", "updateThirdPartyLicenses", "generateSbom", "generateOtherSbom",
+                        "generateFolderSbom",
                     )) {
-                        println(name + "=" + tasks.named(name, type).get().licenseDecisions.get())
+                        val task = tasks.named(name, type).get()
+                        println(name + "=" + task.licenseDecisions.get() + " " + task.overriddenLicenses.get())
                     }
                 }
             }
@@ -257,15 +263,17 @@ class HivemqLicensePluginTest {
 
         val result = gradleRunner("printDecisions").build()
 
-        val expected = "{org.example:lib=LicenseDecision(license=LicenseRef-example, reason=commercial license, " +
+        val decisions = "{org.example:lib=LicenseDecision(license=LicenseRef-example, reason=commercial license, " +
             "url=https://example.com/terms), org.example:other=LicenseDecision(license=GPL-3.0-only, " +
             "reason=reviewed for this module, url=null)}"
+        val expected = "$decisions {org.example:third=MIT}"
         assertThat(result.output)
-            .contains("extension=$expected")
+            .contains("extension=$decisions")
             .contains("checkApprovedLicenses=$expected")
             .contains("updateThirdPartyLicenses=$expected")
             .contains("generateSbom=$expected")
             .contains("generateOtherSbom=$expected")
+            .contains("generateFolderSbom={} {}")
     }
 
     @Test
@@ -331,6 +339,36 @@ class HivemqLicensePluginTest {
         assertThat(result.output.lines().single { it.startsWith("task=") })
             .contains("org.example:task-lib:LicenseDecision(license=LicenseRef-task, reason=reviewed for this task")
         assertThat(result.output).contains("built=LicenseDecision(license=LicenseRef-x, reason=why, url=null)")
+    }
+
+    @Test
+    fun `bundledBoms reaches checkApprovedLicenses and every SBOM task but not updateThirdPartyLicenses`() {
+        setup(
+            """
+            hivemqLicense {
+                bundledBoms.from("frontend.cdx.json")
+            }
+            tasks.register<com.hivemq.tools.license.gradle.sbom.GenerateSbomTask>("generateOtherSbom")
+            tasks.register("printBundledBoms") {
+                doLast {
+                    val type = com.hivemq.tools.license.gradle.LicenseResolvingTask::class.java
+                    for (name in listOf(
+                        "checkApprovedLicenses", "updateThirdPartyLicenses", "generateSbom", "generateOtherSbom"
+                    )) {
+                        println(name + "=" + tasks.named(name, type).get().bundledBoms.files.map { it.name })
+                    }
+                }
+            }
+            """.trimIndent()
+        )
+
+        val result = gradleRunner("printBundledBoms").build()
+
+        assertThat(result.output)
+            .contains("checkApprovedLicenses=[frontend.cdx.json]")
+            .contains("updateThirdPartyLicenses=[]")
+            .contains("generateSbom=[frontend.cdx.json]")
+            .contains("generateOtherSbom=[frontend.cdx.json]")
     }
 
     @Test

@@ -19,6 +19,7 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.hivemq.tools.license.gradle.sbom.BomFilter
+import com.hivemq.tools.license.gradle.sbom.NpmBoms
 import org.cyclonedx.Version
 import java.io.File
 import java.util.*
@@ -244,6 +245,10 @@ object LicenseResolver {
         }
     }
 
+    // the order of the result: by module id, then by version as text (10.0.0 before 9.0.0), so that a module listed
+    // once keeps the place it had when the result was keyed by module id alone; the group only tells apart the rest
+    private val RESULT_ORDER = compareBy<Coordinates>({ it.moduleId }, { it.version }, { it.group })
+
     private val SPDX_IDS_IGNORING_CASE = buildMap {
         for ((id, license) in SPDX_ID_MAP) {
             putIfAbsent(id.lowercase(), license)
@@ -255,11 +260,22 @@ object LicenseResolver {
         SPDX_ID_MAP[spdxId] ?: SPDX_IDS_IGNORING_CASE[spdxId.lowercase()]
 
     /**
-     * The licenses of the components in [dependencyLicenseFile], or a failure that lists every license problem found;
-     * a CycloneDX BOM older than 1.3 fails at once, as it cannot carry [METADATA_UNRESOLVED_PROPERTY]. Before the
-     * licenses are read, the BOM is filtered ([BomFilter]): the internal own modules go, the modules in
-     * [providedModules] go unless public, and an unlisted own module that may be public is a problem. A module with
-     * one of the [licenseDecisions] is resolved to the license it names, before anything else is tried.
+     * The licenses of the components in [dependencyLicenseFile], or a failure that lists every license problem found; a
+     * CycloneDX BOM older than 1.3 fails at once, as it cannot carry [METADATA_UNRESOLVED_PROPERTY], and so does one
+     * whose specVersion is not text. Before the licenses are read, the BOM is filtered ([BomFilter]): the internal own
+     * modules go, the modules in [providedModules] go unless public, and an unlisted own module that may be public is a
+     * problem. A module with one of the [licenseDecisions] is resolved to the license it names, before anything else is
+     * tried. The result holds one entry per module version (see [add]). The packages of the [bundledBomFiles], BOMs
+     * that `pnpm sbom` writes, join the BOM ([NpmBoms.joinFiles]) before own modules are classified, so they are
+     * checked like its components; next to pnpm's license list they fail the resolution, and so does a file that is
+     * neither a CycloneDX BOM nor that list ([NpmBoms.isLicenseList]). A BOM whose top-level component is an npm
+     * package, as `pnpm sbom` writes it for a frontend, has to have the shape [NpmBoms.requireShape] checks. A decision
+     * that matches no dependency is a problem; without [reportEveryUnusedDecision], only when the input, the BOM with
+     * the bundled BOMs joined or pnpm's license list, which holds npm packages alone, holds a module of the decision's
+     * form: an npm package for a package name (no colon), a component that is no npm package, the top-level one
+     * included, for `group:name`, see [Decisions.describeUnused]; one on a package name also when the build declares
+     * no bundled BOMs (not [buildDeclaresBundledBoms]), as a mistyped `group:name` reads as one. [notice] gets a
+     * message about a way of reading the file that a later major release drops, such as pnpm's license list.
      */
     fun resolveLicenses(
         dependencyLicenseFile: File,
@@ -269,38 +285,146 @@ object LicenseResolver {
         providedModules: Set<String> = emptySet(),
         dependencyLicenseOrigin: () -> String? = { null },
         licenseDecisions: Map<String, LicenseDecision> = emptyMap(),
-    ): TreeMap<String, ResolvedDependency> {
+        bundledBomFiles: List<File> = emptyList(),
+        notice: (String) -> Unit = {},
+        reportEveryUnusedDecision: Boolean = true,
+        buildDeclaresBundledBoms: Boolean = false,
+    ): TreeMap<Coordinates, ResolvedDependency> = resolveLicenses(
+        Settings(
+            dependencyLicenseFile, ignoredGroupPrefixes, allowedArtifacts, overriddenLicenses, providedModules,
+            dependencyLicenseOrigin, licenseDecisions, bundledBomFiles, notice, reportEveryUnusedDecision,
+            buildDeclaresBundledBoms,
+        )
+    )
+
+    /**
+     * The inputs of a resolution, named and described as the parameters of [resolveLicenses]; the license tasks build
+     * one for it and for [resolveJoinedLicenses].
+     */
+    internal data class Settings(
+        val dependencyLicenseFile: File,
+        val ignoredGroupPrefixes: Set<String>,
+        val allowedArtifacts: Set<String>,
+        val overriddenLicenses: Map<String, String> = emptyMap(),
+        val providedModules: Set<String> = emptySet(),
+        val dependencyLicenseOrigin: () -> String? = { null },
+        val licenseDecisions: Map<String, LicenseDecision> = emptyMap(),
+        val bundledBomFiles: List<File> = emptyList(),
+        val notice: (String) -> Unit = {},
+        val reportEveryUnusedDecision: Boolean = true,
+        val buildDeclaresBundledBoms: Boolean = false,
+    )
+
+    /** The file the licenses are read from and the bundled BOMs joined to it, as the messages name them. */
+    private fun sourceOf(settings: Settings) =
+        LicenseSource(settings.dependencyLicenseFile, settings.dependencyLicenseOrigin, settings.bundledBomFiles)
+
+    /** [resolveLicenses] with its parameters in [settings]. */
+    internal fun resolveLicenses(settings: Settings): TreeMap<Coordinates, ResolvedDependency> {
+        val tree: JsonNode? = ObjectMapper().readTree(settings.dependencyLicenseFile)
+        if (tree is ObjectNode && NpmBoms.isCycloneDx(tree)) {
+            checkBom(tree, settings)
+            // the jar's bundled content joins before own modules are classified, so its internal packages are left out
+            // like any internal module
+            NpmBoms.joinFiles(tree, settings.bundledBomFiles)
+        }
+        return resolveTree(tree, settings)
+    }
+
+    /**
+     * [resolveLicenses] for [joined], the BOM read from the [Settings.dependencyLicenseFile] of [settings] with its
+     * [Settings.bundledBomFiles] joined to it already, as `generateSbom` joins them once for the SBOM and for this
+     * check; the files are named in the messages only. Checks the joined BOM as [resolveLicenses] checks the file, and
+     * resolves a copy, so [joined] stays as it is.
+     */
+    internal fun resolveJoinedLicenses(
+        joined: ObjectNode,
+        settings: Settings,
+    ): TreeMap<Coordinates, ResolvedDependency> {
+        val tree = joined.deepCopy()
+        if (NpmBoms.isCycloneDx(tree)) checkBom(tree, settings)
+        return resolveTree(tree, settings)
+    }
+
+    /**
+     * Fails unless [tree], a CycloneDX BOM read from the file of [settings], can be resolved: a frontend's BOM, whose
+     * top-level component is an npm package, needs the shape [NpmBoms.requireShape] checks, as a bundled BOM does, and
+     * a spec version needs to be text and, as a BOM older than 1.3 cannot carry [METADATA_UNRESOLVED_PROPERTY], 1.3 or
+     * later.
+     */
+    private fun checkBom(tree: ObjectNode, settings: Settings) {
+        val source = sourceOf(settings)
+        // the checks a bundled BOM gets, for a frontend's BOM that a report or check task reads on its own
+        if (NpmBoms.hasNpmRoot(tree)) NpmBoms.requireShape(tree, "The BOM ${source.path}")
+        val declared = tree.get("specVersion")
+        check(declared == null || declared.isTextual) {
+            "The BOM ${source.describe(withBundled = false)} has a specVersion that is not text, $declared: " +
+                "CycloneDX writes it as a string, such as \"1.6\""
+        }
+        val specVersion = declared?.asText()
+        val minor = specVersion?.let { SPEC_VERSION_1.matchEntire(it)?.groupValues?.get(1)?.toIntOrNull() }
+        check(minor == null || minor >= FIRST_MINOR_WITH_PROPERTIES) {
+            "The BOM ${source.describe(withBundled = false)} declares CycloneDX specVersion $specVersion, which has " +
+                "no component properties, so an own module whose Maven metadata is incomplete cannot be told from an " +
+                "internal one; set the schemaVersion of generateDependencyBom, or of the task that writes it, to " +
+                "1.$FIRST_MINOR_WITH_PROPERTIES or later"
+        }
+    }
+
+    /**
+     * What [resolveLicenses] does with the [settings] of the resolution once the bundled BOMs, if any, are joined to
+     * [tree], read from [Settings.dependencyLicenseFile]: pnpm's license list goes to [resolvePnpmLicenses], a
+     * CycloneDX BOM is filtered and resolved here.
+     */
+    private fun resolveTree(tree: JsonNode?, settings: Settings): TreeMap<Coordinates, ResolvedDependency> {
+        val source = sourceOf(settings)
         val objectMapper = ObjectMapper()
-        val tree = objectMapper.readTree(dependencyLicenseFile)
-        val source = LicenseSource(dependencyLicenseFile, dependencyLicenseOrigin)
-        val own = OwnModules(ignoredGroupPrefixes, allowedArtifacts)
+        val own = OwnModules(settings.ignoredGroupPrefixes, settings.allowedArtifacts)
         // an override naming an unknown license is a problem of its own, and its module is not resolved any further
-        val invalidOverrides = overriddenLicenses.filterValues { knownLicense(it) == null }
+        val invalidOverrides = settings.overriddenLicenses.filterValues { knownLicense(it) == null }
         val problems = invalidOverrides.map { (moduleId, spdxId) ->
             "Overridden license '$spdxId' for '$moduleId' is not a known SPDX license ID"
         }.toMutableList()
         // so is a decision that cannot be applied
-        val setAside = invalidOverrides.keys + checkDecisions(licenseDecisions, overriddenLicenses, problems)
-        val decisions = Decisions(licenseDecisions, setAside, problems)
-        // a CycloneDX BOM may leave out an empty components array; a pnpm report, keyed by license name, has neither
-        val root = tree as? ObjectNode
-        if (root == null || (root.get("bomFormat")?.textValue() != "CycloneDX" && !root.has("components"))) {
-            return resolvePnpmLicenses(source, tree, own, overriddenLicenses, decisions, problems)
+        val setAside =
+            invalidOverrides.keys + checkDecisions(settings.licenseDecisions, settings.overriddenLicenses, problems)
+        val decisions = Decisions(settings.licenseDecisions, setAside, problems)
+        if (tree !is ObjectNode || !NpmBoms.isCycloneDx(tree)) {
+            // anything else would pass as a license list without packages
+            check(NpmBoms.isLicenseList(tree)) {
+                "The file ${source.describe(withBundled = false)} is neither a CycloneDX BOM nor " +
+                    "${NpmBoms.LICENSE_LIST}: pass a CycloneDX BOM, such as the one generateDependencyBom writes or, " +
+                    "for a frontend, the one that ${NpmBoms.COMMAND} writes"
+            }
+            check(source.bundled.isEmpty()) {
+                "Bundled BOMs join a CycloneDX BOM, but ${source.describe(withBundled = false)} is pnpm's license " +
+                    "list; the bundled ${if (source.bundled.size == 1) "BOM is" else "BOMs are"} " +
+                    source.bundled.joinToString { "'${it.absolutePath}'" }
+            }
+            settings.notice(
+                "reads pnpm's license list ${source.path}, which a later major release of the plugin will not read: " +
+                    "pass the BOM that ${NpmBoms.COMMAND} writes instead"
+            )
+            return resolvePnpmLicenses(source, tree as ObjectNode, own, settings, decisions, problems)
         }
-        val specVersion = root.get("specVersion")?.takeIf { it.isTextual }?.asText()
-        val minor = specVersion?.let { SPEC_VERSION_1.matchEntire(it)?.groupValues?.get(1)?.toIntOrNull() }
-        check(minor == null || minor >= FIRST_MINOR_WITH_PROPERTIES) {
-            "The BOM ${source.describe()} declares CycloneDX specVersion $specVersion, which has no component " +
-                "properties, so an own module whose Maven metadata is incomplete cannot be told from an internal " +
-                "one; set the schemaVersion of generateDependencyBom, or of the task that writes it, to " +
-                "1.$FIRST_MINOR_WITH_PROPERTIES or later"
+        val root: ObjectNode = tree
+        // whether the input, the top-level component included, holds npm packages (true) and other components
+        // (false), read before the filter, and only for a lenient task with decisions, the only one that asks
+        val asked = !settings.reportEveryUnusedDecision && settings.licenseDecisions.isNotEmpty()
+        val inputKinds = if (!asked) emptySet() else {
+            (listOfNotNull(root.path("metadata").get("component") as? ObjectNode) + BomFilter.components(root))
+                .mapTo(hashSetOf(), BomFilter::isNpm)
         }
+        // before the filter: file names are keyed by every resolved module, and the SBOM keeps identified ones
+        problems += describeKindClashes(root)
         // own modules are classified on the whole tree first, so a new one cannot hide behind hivemqProvided; the
         // filter runs on the tree, so a left-out component never reaches the model
         val unlisted = linkedMapOf<String, Pair<Coordinates, String?>>()
         for (component in BomFilter.components(root)) {
-            val coordinates = BomFilter.coordinatesOf(component) ?: continue
-            val kind = own.classify(coordinates, BomFilter.isProject(component), BomFilter.mayBePublic(component))
+            val identity = BomFilter.identityOf(component)
+            val coordinates = identity.coordinates ?: continue
+            val mayBePublic = BomFilter.mayBePublic(component, identity.isNpm)
+            val kind = own.classify(coordinates, BomFilter.isProject(component), mayBePublic)
             if (kind != OwnModules.Kind.UNLISTED) continue
             // once per module, whatever the number of versions; a declared license, in any version, is the stronger
             // sign of a public module, so its message wins over incomplete metadata
@@ -314,10 +438,10 @@ object LicenseResolver {
         }
         // what the filter below leaves out, so that a decision for such a module can say why it matches nothing; an
         // unlisted module first, as the failure reports it next to the decision, also when the host provides it
-        if (licenseDecisions.isNotEmpty()) {
+        if (settings.licenseDecisions.isNotEmpty()) {
             decisions.leftOut(unlisted.keys, UNLISTED_REASON)
             decisions.leftOut(BomFilter.modulesOfKind(root, own, OwnModules.Kind.INTERNAL), INTERNAL_REASON)
-            val isProvided = { component: ObjectNode -> BomFilter.moduleIdOf(component) in providedModules }
+            val isProvided = { component: ObjectNode -> BomFilter.moduleIdOf(component) in settings.providedModules }
             // the provided modules that are not public, and everything nested in any provided one
             val hidden = BomFilter.components(root).filter(isProvided).map(BomFilter::moduleIdOf)
                 .filterNot(own::isPublic) + BomFilter.nestedIn(root, isProvided).map(BomFilter::moduleIdOf)
@@ -325,7 +449,7 @@ object LicenseResolver {
         }
         // the same filter as the SBOM's, but the provided components that stay are the public ones, listed with nothing
         // nested in them, as none of that ships
-        val publicProvided = BomFilter.keepShipped(root, own, providedModules) { _, _ ->
+        val publicProvided = BomFilter.keepShipped(root, own, settings.providedModules) { _, _ ->
             { component: ObjectNode -> own.isPublic(BomFilter.moduleIdOf(component)) }
         }
         BomFilter.dropNested(root) { it in publicProvided }
@@ -333,10 +457,11 @@ object LicenseResolver {
         // after the filter, so that what a provided unlisted module carried has gone with it
         BomFilter.dropModules(root, unlisted.keys) { true }
         val bom = objectMapper.treeToValue(root, DependencyReport.Bom::class.java)
-        val entries = TreeMap<String, ResolvedDependency>()
+        val entries = TreeMap<Coordinates, ResolvedDependency>(RESULT_ORDER)
         fun resolveOne(component: DependencyReport.Component) {
-            val group = component.group ?: return
-            val coordinates = Coordinates(group, component.name, component.version)
+            // an npm package goes by its package name, which a group cannot express for an unscoped one
+            val identity = ComponentIdentity.of(component.purl, component.group, component.name, component.version)
+            val coordinates = identity.coordinates ?: return
             val listed = component.licenses.orEmpty().filterNot { offersNothing(it) || isConcluded(it) }
             val written = listed.map(::describeChoice)
             // the build's reviewed statement about the module, so it wins over everything below; checked against the
@@ -350,9 +475,9 @@ object LicenseResolver {
             }
             val note = { describeUnresolvedMetadata(component) }
             if (decisions.settle(coordinates, declaredLicenses, written, entries, note)) return
-            val resolvedLicense = resolveOverriddenOrBuiltIn(coordinates.moduleId, overriddenLicenses)
+            val resolvedLicense = resolveOverriddenOrBuiltIn(coordinates.moduleId, settings.overriddenLicenses)
             if (resolvedLicense != null) {
-                entries[coordinates.moduleId] = ResolvedDependency(coordinates, listOf(resolvedLicense))
+                entries.add(ResolvedDependency(coordinates, listOf(resolvedLicense)))
                 return
             }
             // every entry is one way the component may be used; one that offers nothing is no part of the list
@@ -371,7 +496,7 @@ object LicenseResolver {
                 // BOM; a published version of the same module declares its license
                 val project = OwnModules.isProjectComponent(component.purl, component.bomRef)
                 if (project && coordinates.moduleId in OwnModules.PUBLIC_HIVEMQ_MODULES) {
-                    entries[coordinates.moduleId] = ResolvedDependency(coordinates, listOf(KnownLicense.APACHE_2_0))
+                    entries.add(ResolvedDependency(coordinates, listOf(KnownLicense.APACHE_2_0)))
                     return
                 }
                 problems += "No license found for '$coordinates'" + describeUnresolvedMetadata(component) +
@@ -392,7 +517,7 @@ object LicenseResolver {
                 return
             }
             val declared = SpdxExpression.expressionOf(options.map { it.declared })
-            entries[coordinates.moduleId] = ResolvedDependency(coordinates, chosenLicenses, declared)
+            entries.add(ResolvedDependency(coordinates, chosenLicenses, declared))
         }
         // nested components are resolved on their own, in document order; the filter above already decided which stay
         fun resolve(components: List<DependencyReport.Component>) {
@@ -403,10 +528,23 @@ object LicenseResolver {
         }
         resolve(bom.components)
         resolve(bom.metadata?.component?.components.orEmpty())
-        problems += decisions.describeUnused("a module id is group:name, without a version")
+        problems += decisions.describeUnused(
+            "a module id is group:name, or the package name of an npm package, without a version",
+        ) { moduleId -> reportsUnused(settings, inputKinds, moduleId) }
         failOnProblems(source, problems)
         return entries
     }
+
+    /**
+     * Whether a decision on [moduleId] that matches no dependency is a problem, given the [inputKinds] of the input,
+     * with the bundled BOMs joined: whether it holds npm packages (true) and other components (false). Always with
+     * [Settings.reportEveryUnusedDecision]; otherwise `group:name` only when the input holds another component, and a
+     * package name when it holds an npm package or the build declares no bundled BOMs, which may hold the package, so
+     * that a mistyped Java key, which reads as a package name, still fails a build without npm packages.
+     */
+    private fun reportsUnused(settings: Settings, inputKinds: Set<Boolean>, moduleId: String): Boolean =
+        settings.reportEveryUnusedDecision || if (':' in moduleId) false in inputKinds
+        else true in inputKinds || !settings.buildDeclaresBundledBoms
 
     /**
      * One way a component may be used: the [licenses] that then apply together, or null when one of them is not
@@ -558,12 +696,25 @@ object LicenseResolver {
     /** The [items], each in single quotes, separated by commas. */
     private fun quote(items: List<String>) = items.joinToString { "'$it'" }
 
-    // the file the licenses were read from and, when known, how this build obtained it; finding out the origin may
-    // wait for a build event, so it is only asked for when a message needs it
-    private class LicenseSource(val file: File, val origin: () -> String?) {
-        fun describe(): String {
+    /**
+     * The [file] the licenses were read from, the [bundled] BOMs joined to it and, when known, how this build obtained
+     * it, its [origin]; finding out the origin may wait for a build event, so it is only asked for when a message needs
+     * it.
+     */
+    private class LicenseSource(val file: File, val origin: () -> String?, val bundled: List<File>) {
+        /**
+         * The file alone, its origin not asked for: the description of a frontend's BOM and of pnpm's license list,
+         * which the plugin's BOM task, the one file with an origin, never writes.
+         */
+        val path: String get() = "'${file.absolutePath}'"
+
+        /** The file with its origin and, with [withBundled], the bundled BOMs joined to it. */
+        fun describe(withBundled: Boolean): String {
             val origin = origin()
-            return if (origin == null) "'${file.absolutePath}'" else "'${file.absolutePath}' ($origin)"
+            val main = if (origin == null) path else "$path ($origin)"
+            if (!withBundled || bundled.isEmpty()) return main
+            val noun = if (bundled.size == 1) "BOM" else "BOMs"
+            return "$main with the bundled $noun ${bundled.joinToString { "'${it.absolutePath}'" }}"
         }
     }
 
@@ -575,10 +726,30 @@ object LicenseResolver {
         return " (its Maven metadata is incomplete: $reason)"
     }
 
+    /**
+     * A problem for each npm package of [root] and component of another kind that share a key, the coordinates by
+     * which the SBOM finds a module version's concluded license and file name, so that the two would share them. A
+     * component without a group counts too, under an empty group.
+     */
+    private fun describeKindClashes(root: ObjectNode): List<String> {
+        val kinds = mutableMapOf<Coordinates, Pair<Boolean, String>>()
+        return BomFilter.components(root).mapNotNull { component ->
+            val identity = BomFilter.identityOf(component)
+            val named = BomFilter.nonEmptyRefOf(component) ?: component.get("purl")?.takeIf { it.isTextual }?.asText()
+                ?: "${component.path("name").asText()}@${component.path("version").asText()}"
+            val first = kinds.putIfAbsent(identity.key, identity.isNpm to named)
+            if (first == null || first.first == identity.isNpm) return@mapNotNull null
+            val (npmPackage, other) = if (identity.isNpm) named to first.second else first.second to named
+            "'${identity.key}' names both the npm package '$npmPackage' and '$other', which is no npm package: the " +
+                "license tasks and the SBOM key a module version by these coordinates, so the two would share a " +
+                "license and a file name; the plugin cannot tell them apart"
+        }
+    }
+
     private fun failOnProblems(source: LicenseSource, problems: List<String>) {
         check(problems.isEmpty()) {
             val noun = if (problems.size == 1) "problem" else "problems"
-            "${problems.size} license $noun found in ${source.describe()}:\n" +
+            "${problems.size} license $noun found in ${source.describe(withBundled = true)}:\n" +
                     problems.joinToString("\n") { "  $it" }
         }
     }
@@ -587,45 +758,51 @@ object LicenseResolver {
         source: LicenseSource,
         tree: JsonNode,
         own: OwnModules,
-        overriddenLicenses: Map<String, String>,
+        settings: Settings,
         decisions: Decisions,
         problems: MutableList<String>,
-    ): TreeMap<String, ResolvedDependency> {
-        val entries = TreeMap<String, ResolvedDependency>()
+    ): TreeMap<Coordinates, ResolvedDependency> {
+        val entries = TreeMap<Coordinates, ResolvedDependency>(RESULT_ORDER)
         for ((_, packages) in tree.properties()) {
             for (pkg in packages) {
                 val name = pkg.get("name")?.asText() ?: continue
-                val version = pkg.get("versions")?.firstOrNull()?.asText() ?: continue
                 val spdxId = pkg.get("license")?.asText()
-                val coordinates = Coordinates("", name, version)
-                // an own package is hidden unless listed, whatever it declares: internal frontend packages carry
-                // licenses, so a license tells nothing about being public here
-                if (own.classify(coordinates) == OwnModules.Kind.INTERNAL) {
-                    decisions.leftOut(listOf(coordinates.moduleId), INTERNAL_REASON)
-                    continue
+                // pnpm lists a package once with every version it installed, each one shipping
+                for (version in pkg.get("versions")?.map { it.asText() }.orEmpty()) {
+                    val coordinates = Coordinates("", name, version)
+                    // an own package is hidden unless listed, whatever it declares: internal frontend packages carry
+                    // licenses, so a license tells nothing about being public here
+                    if (own.classify(coordinates) == OwnModules.Kind.INTERNAL) {
+                        decisions.leftOut(listOf(coordinates.moduleId), INTERNAL_REASON)
+                        continue
+                    }
+                    // pnpm writes Unknown for a package that declares no license
+                    val declared = listOfNotNull(spdxId?.takeIf { it != "Unknown" })
+                    val trees = { DeclaredLicenses(declared.map { SpdxExpression(it).tree }) }
+                    if (decisions.settle(coordinates, trees, declared, entries)) continue
+                    val resolvedLicense = resolveOverriddenOrBuiltIn(coordinates.moduleId, settings.overriddenLicenses)
+                    if (resolvedLicense != null) {
+                        entries.add(ResolvedDependency(coordinates, listOf(resolvedLicense)))
+                        continue
+                    }
+                    if (spdxId == null || spdxId == "Unknown") {
+                        problems += "No license found for '$coordinates'"
+                        continue
+                    }
+                    val result = SpdxExpression(spdxId).evaluate()
+                    if (result.licenses == null) {
+                        problems += "License not on the approved list for '$coordinates': ${result.describe(spdxId)}"
+                        continue
+                    }
+                    entries.add(ResolvedDependency(coordinates, result.licenses))
                 }
-                // pnpm writes Unknown for a package that declares no license
-                val declared = listOfNotNull(spdxId?.takeIf { it != "Unknown" })
-                val trees = { DeclaredLicenses(declared.map { SpdxExpression(it).tree }) }
-                if (decisions.settle(coordinates, trees, declared, entries)) continue
-                val resolvedLicense = resolveOverriddenOrBuiltIn(coordinates.moduleId, overriddenLicenses)
-                if (resolvedLicense != null) {
-                    entries[coordinates.moduleId] = ResolvedDependency(coordinates, listOf(resolvedLicense))
-                    continue
-                }
-                if (spdxId == null || spdxId == "Unknown") {
-                    problems += "No license found for '$coordinates'"
-                    continue
-                }
-                val result = SpdxExpression(spdxId).evaluate()
-                if (result.licenses == null) {
-                    problems += "License not on the approved list for '$coordinates': ${result.describe(spdxId)}"
-                    continue
-                }
-                entries[coordinates.moduleId] = ResolvedDependency(coordinates, result.licenses)
             }
         }
-        problems += decisions.describeUnused("a package goes by its name, without a version")
+        // the list holds npm packages alone, so a lenient task skips a decision on group:name, as for a frontend's BOM
+        val inputKinds = if (tree.any { it.size() > 0 }) setOf(true) else emptySet()
+        problems += decisions.describeUnused("a package goes by its name, without a version") { moduleId ->
+            reportsUnused(settings, inputKinds, moduleId)
+        }
         failOnProblems(source, problems)
         return entries
     }
@@ -698,6 +875,13 @@ object LicenseResolver {
         val setAside = mutableSetOf<String>()
         for ((moduleId, decision) in licenseDecisions) {
             val found = buildList {
+                // no Maven group starts with @: the group and name CycloneDX splits a scoped npm package into
+                if (moduleId.startsWith("@") && ':' in moduleId) {
+                    add(
+                        "License decision for '$moduleId' names no module: a Maven group does not start with '@', " +
+                            "and an npm package goes by its package name, '${moduleId.replaceFirst(':', '/')}'"
+                    )
+                }
                 val license = decision.license
                 when {
                     license.isBlank() -> add("License decision for '$moduleId' names no license")
@@ -821,7 +1005,7 @@ object LicenseResolver {
             coordinates: Coordinates,
             declared: () -> DeclaredLicenses,
             written: List<String>,
-            entries: MutableMap<String, ResolvedDependency>,
+            entries: MutableMap<Coordinates, ResolvedDependency>,
             note: () -> String = { "" },
         ): Boolean {
             val moduleId = coordinates.moduleId
@@ -842,7 +1026,7 @@ object LicenseResolver {
             // a LicenseRef- names terms of our own, which nothing has to declare
             val license = if (reference) decision.license else declaredId(moduleId, decision.license, licenses.trees)
             if (license != null) {
-                entries[moduleId] = ResolvedDependency(coordinates, listOf(DecidedLicense(license, decision.url)))
+                entries.add(ResolvedDependency(coordinates, listOf(DecidedLicense(license, decision.url))))
                 return true
             }
             val readAs = licenses.builtIn?.let { ", read as the plugin's built-in expression '$it'," }.orEmpty()
@@ -871,15 +1055,20 @@ object LicenseResolver {
 
         /**
          * A problem for each decision whose module the input does not list, so that none outlives its module, with the
-         * reason the module was left out, or else with [idForm], how the input names modules.
+         * reason the module was left out, or else with [idForm], how the input names modules. A decision whose module
+         * id [reported] rejects is none, as a lenient caller does for one whose form the input holds no module of:
+         * every license task the plugin configures but the SBOM task of a frontend shipped as a folder gets the
+         * build's decisions, while the bundled BOMs reach only some of them, so such a decision may be for a module
+         * that another task checks.
          */
-        fun describeUnused(idForm: String): List<String> = (decisions.keys - seen).map { moduleId ->
-            val start = "License decision for '$moduleId' matches no dependency whose license is checked"
-            when (val reason = reasons[moduleId]) {
-                null -> "$start ($idForm): remove it, or correct the id"
-                else -> "$start, $reason"
+        fun describeUnused(idForm: String, reported: (String) -> Boolean = { true }): List<String> =
+            (decisions.keys - seen).filter(reported).map { moduleId ->
+                val start = "License decision for '$moduleId' matches no dependency whose license is checked"
+                when (val reason = reasons[moduleId]) {
+                    null -> "$start ($idForm): remove it, or correct the id"
+                    else -> "$start, $reason"
+                }
             }
-        }
     }
 
     // the caller has already set aside modules whose override names an unknown license, so one here is a bug
@@ -917,6 +1106,17 @@ object LicenseResolver {
     private fun isMpl20(name: String, url: String?): Boolean {
         if (url != null && UNAPPROVED_MPL_URL.containsMatchIn(url)) return false
         return name.matches(MPL_2_0_NAME) || (name.matches(MPL_NAME) && url != null && url.matches(MPL_2_0_URL))
+    }
+
+    /**
+     * Puts [dependency] into the result under its coordinates, one entry per module version. Components that share
+     * coordinates count as one module version, the one resolved last standing: Maven variants of a module that differ
+     * in their classifier alone, as netty's native jars share `group:name:version`, and an npm package with and without
+     * purl qualifiers. An npm package and a component of another kind under the same coordinates fail the resolution
+     * instead (see [resolveLicenses]), as they would share a license and a file name.
+     */
+    private fun MutableMap<Coordinates, ResolvedDependency>.add(dependency: ResolvedDependency) {
+        this[dependency.coordinates] = dependency
     }
 
     fun convertLicense(license: DependencyReport.LicenseEntry, coordinates: Coordinates): License {

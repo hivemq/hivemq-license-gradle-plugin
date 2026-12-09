@@ -45,6 +45,9 @@ class SbomMergerTest {
     // the SDK as the broker describes it in a composite build that includes the SDK's build
     private val compositeSdk = "pkg:maven/com.hivemq/hivemq-extension-sdk@4.58.0-SNAPSHOT?project_path=%3A"
 
+    // a scoped npm package as pnpm writes its purl, with the scope escaped
+    private val npmFoo = "pkg:npm/%40scope/foo@1.0.0"
+
     private val declaredReasons =
         listOf("the extensions run on the broker of the platform image, whose SBOM describes it")
 
@@ -162,6 +165,15 @@ class SbomMergerTest {
     private fun libraryWithLicenses(vararg licenses: String) = """
         {
           "type": "library", "bom-ref": "${ref("lib")}", "group": "org.example", "name": "lib", "version": "1.0",
+          "licenses": [ ${licenses.joinToString(", ")} ]
+        }
+    """.trimIndent()
+
+    /** The scoped npm package `@scope/foo` 1.0.0, as pnpm writes it, with [licenses] as its `licenses`. */
+    private fun npmPackageWithLicenses(vararg licenses: String) = """
+        {
+          "type": "library", "bom-ref": "$npmFoo", "purl": "$npmFoo",
+          "group": "@scope", "name": "foo", "version": "1.0.0",
           "licenses": [ ${licenses.joinToString(", ")} ]
         }
     """.trimIndent()
@@ -647,6 +659,16 @@ class SbomMergerTest {
     }
 
     @Test
+    fun `fails on an npm package whose parts conclude different licenses, naming it by package name`() {
+        assertThatThrownBy {
+            merge(
+                part("alpha", components = npmPackageWithLicenses(licenseEntry("MIT")), dependsOn = listOf(npmFoo)),
+                part("beta", components = npmPackageWithLicenses(licenseEntry("ISC")), dependsOn = listOf(npmFoo)),
+            )
+        }.hasMessageContaining("under '@scope/foo'")
+    }
+
+    @Test
     fun `keeps a library that only one of its parts lists hashes for`() {
         val hashed = library("lib", "aa")
         val unhashed = libraryWithoutHashes()
@@ -737,6 +759,18 @@ class SbomMergerTest {
 
         // the whole list of the part whose conclusion stands, its declared entries included
         assertThat(merged.component("lib")["licenses"]).isEqualTo(mapper.readTree(beta)["licenses"])
+    }
+
+    @Test
+    fun `keeps the concluded licenses that licenseConflicts gives for an npm package by its package name`() {
+        val beta = npmPackageWithLicenses(licenseEntry("ISC"))
+        val merged = merge(
+            part("alpha", components = npmPackageWithLicenses(licenseEntry("MIT")), dependsOn = listOf(npmFoo)),
+            part("beta", components = beta, dependsOn = listOf(npmFoo)),
+            with = product.copy(licenseConflicts = mapOf("@scope/foo" to "ISC")),
+        ).root
+
+        assertThat(merged.component("foo")["licenses"]).isEqualTo(mapper.readTree(beta)["licenses"])
     }
 
     @Test
@@ -2800,6 +2834,26 @@ class SbomMergerTest {
         for ((spelling, purls) in spellings) {
             val (identified, described) = purls
             // the identified component's bom-ref is no purl, so the package comes from its purl field
+            val merged = merge(
+                partIdentifying("dns", mapOf("identified" to packaged("identified", identified))),
+                broker(mapOf(described to packaged(described, described))),
+                with = hosted,
+            )
+
+            assertThat(merged.root.dependsOn(primaryRef("dns"))).describedAs(spelling)
+                .containsExactlyInAnyOrder(described, ref("lib"))
+        }
+    }
+
+    @Test
+    fun `matches the package of an identified npm package by the package name the license tasks read`() {
+        val spellings = mapOf(
+            "empty path segment" to ("pkg:npm//foo@1.0.0" to "pkg:npm/foo@2.0.0"),
+            "trailing slash" to ("pkg:npm/foo/@1.0.0" to "pkg:npm/foo@2.0.0"),
+        )
+
+        for ((spelling, purls) in spellings) {
+            val (identified, described) = purls
             val merged = merge(
                 partIdentifying("dns", mapOf("identified" to packaged("identified", identified))),
                 broker(mapOf(described to packaged(described, described))),

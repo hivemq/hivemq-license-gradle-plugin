@@ -3,7 +3,8 @@
 [![Gradle Plugin Portal](https://img.shields.io/gradle-plugin-portal/v/com.hivemq.tools.license?color=brightgreen&style=for-the-badge)](https://plugins.gradle.org/plugin/com.hivemq.tools.license)
 [![GitHub](https://img.shields.io/github/license/hivemq/hivemq-license-gradle-plugin?color=brightgreen&style=for-the-badge)](LICENSE)
 
-This Gradle plugin generates and validates third-party license reports from CycloneDX BOMs and pnpm license output.
+This Gradle plugin generates and validates third-party license reports from CycloneDX BOMs, also the ones `pnpm sbom`
+writes for npm packages, and from pnpm license output, which those BOMs supersede.
 
 ## Example
 
@@ -46,8 +47,15 @@ which writes `build/license/bom.json` and no XML file. The `cyclonedxDirectBom` 
   build whose internal POMs carry one, inherited from a parent POM for example, has nothing left to hide them with and
   drops the license there, or lists them. A build that named a third-party group there to hide its modules removes the
   prefix: they are listed and checked like any other library, with `overriddenLicenses` where their metadata needs it.
-- A build whose jar bundles content that Gradle does not resolve, such as an npm frontend, adds a reason to
-  `hivemqLicense.sbomIncompleteReasons`; otherwise its SBOM declares the dependency graph complete.
+- A build whose jar bundles an npm frontend passes the frontend's `pnpm sbom` output in `hivemqLicense.bundledBoms`,
+  so that its packages are checked and listed in the SBOM (see A bundled frontend under generateSbom). Other content
+  the jar bundles that Gradle does not resolve still takes a reason in `hivemqLicense.sbomIncompleteReasons`;
+  otherwise the SBOM declares the dependency graph complete.
+- The reports list every version of a module the BOM holds, one line per module and version, where earlier releases
+  listed one version per module (and, from pnpm's license list, the first version of a package), so a report that the
+  build commits, such as one under `src/distribution`, may gain lines for the modules present in several versions.
+- pnpm's license list (`pnpm licenses list --json`) is superseded by the BOM that `pnpm sbom` writes: a task that
+  reads it still works and tells in a lifecycle line which BOM to pass instead (see pnpm License JSON).
 
 ## Configuration
 
@@ -67,7 +75,8 @@ The `hivemqLicense` extension provides the following properties:
 | `sbomCreatorName`            | `Property<String>`                     | `HiveMQ GmbH`                       | No       | Name of the organisation that creates the SBOM and ships the component |
 | `sbomCreator`                | `Property<String>`                     | `security@hivemq.com`               | No       | Email address or http(s) URL of that organisation, or the build fails  |
 | `sbomArtifactFileName`       | `Property<String>`                     | `jar` or `shadowJar` file name      | No       | Top-level component's file name; the default needs the `java` plugin   |
-| `sbomIncompleteReasons`      | `ListProperty<String>`                 | `[]`                                | No       | Gaps the plugin cannot detect, e.g. a bundled frontend                 |
+| `sbomIncompleteReasons`      | `ListProperty<String>`                 | `[]`                                | No       | Gaps the plugin cannot detect, e.g. bundled content without a BOM      |
+| `bundledBoms`                | `ConfigurableFileCollection`           | empty                               | No       | CycloneDX BOMs of bundled npm content (`pnpm sbom`) to check and list  |
 
 `sbomTimestamp`, `sbomCreatorName` and `sbomCreator` also apply to every `MergeSbomsTask`, see
 [Product-level SBOMs](#product-level-sboms).
@@ -79,9 +88,9 @@ decisions](#license-decisions).
 ### Own modules
 
 Every module in a group that `ignoredGroupPrefixes` names, or in one of its subgroups (`com.hivemq` covers
-`com.hivemq.tools`, not `com.hivemqx`), is one of the build's own (a package without a group, from a pnpm report, is
-matched by its name, `@hivemq/` for example); a third-party group does not belong there, since naming it no longer hides
-its modules, see below. A module matching `allowedArtifacts` is public: listed in
+`com.hivemq.tools`, not `com.hivemqx`), is one of the build's own (an npm package, from a pnpm report or a BOM with
+`pkg:npm` purls, is matched by its package name, `@hivemq/` for example); a third-party group does not belong there,
+since naming it no longer hides its modules, see below. A module matching `allowedArtifacts` is public: listed in
 the reports, checked and kept in the SBOM like any third-party library. Every other own module is internal: left out of
 the reports, the check and the SBOM, which attaches what it brings in to the component that depended on it, so a
 library that only an internal module brings in stays listed; a project of this build or of an included build is
@@ -91,10 +100,10 @@ modules declaring no license instead: an own module that declares one without be
 it is a public module nobody listed yet, or an internal one that gained a license, which has to lose it again (listing
 it would make it public); nothing else hides a licensed own module. An own module whose Maven metadata CycloneDX could
 not complete fails the same way, since nobody knows what it declares. CycloneDX records that in a component property,
-which exists from CycloneDX 1.3 on, so a BOM declaring an older `specVersion` fails the three tasks too, and the lookup
-that writes the licenses and that property, `includeMetadataResolution` of `generateDependencyBom`, cannot be turned
-off.
-Packages from a pnpm report never fail: internal frontend packages do declare licenses, so they are hidden unless
+which exists from CycloneDX 1.3 on, so a BOM declaring an older `specVersion`, or one that is not text (CycloneDX writes
+a string), fails the three tasks too, and the lookup that writes the licenses and that property,
+`includeMetadataResolution` of `generateDependencyBom`, cannot be turned off.
+An npm package never fails this way: internal frontend packages do declare licenses, so an own package is hidden unless
 listed.
 `allowedArtifacts` takes `group:name`, or a package name, where `*` matches any run of characters. Add to it, as `set`
 replaces the defaults: HiveMQ's libraries on Maven Central (the extension SDK, the MQTT client modules, the
@@ -132,7 +141,9 @@ hivemqLicense {
 ```
 
 A decision covers every version of the module, given as `group:name`, and names one license in one of two forms, never
-an expression:
+an expression. A key that starts with `@` and holds a colon, such as `@scope:name`, the group and name CycloneDX gives a
+scoped npm package, fails every license task, since no Maven group starts with `@`: an npm package goes by its package
+name, `@scope/name`.
 
 - An SPDX id the module itself declares as one way to use it: a license entry, or an alternative of a declared
   expression. We accept that license for this module. It is compared in canonical form (see the expression rules under
@@ -174,27 +185,52 @@ that names neither of the two forms or gives a URL that is not an http(s) one, o
 `overriddenLicenses` names as well (settle it with one of the two), and one for a module whose license is not checked,
 so that no decision outlives its module. The message says why when the plugin left the module out, because the host
 provides it (`hivemqProvided`) or it is an internal own module (see Own modules), and otherwise how a module id is
-written, `group:name` without a version; for an own module that is neither listed nor internal, which fails on its own
-as well, it says to list the module in `allowedArtifacts` if it is public and to remove the decision otherwise. An
-override for such a module is only checked for naming an approved license.
+written, `group:name`, or the package name of an npm package, without a version; for an own module that is neither
+listed nor internal, which fails on its own as well, it says to list the module in `allowedArtifacts` if it is public
+and to remove the decision otherwise. An override for such a module is only checked for naming an approved license.
+
+`checkApprovedLicenses`, like every `CheckApprovedLicensesTask` a build registers and the SBOM task of a frontend
+shipped as a folder, which holds only the decisions the build sets on it, fails on every decision whose module it does
+not check. `updateThirdPartyLicenses`, every other `GenerateSbomTask` and a report task a build registers fail on one
+only when their input, the BOM with the bundled BOMs joined or pnpm's license list, which holds npm packages alone,
+holds a module of the decision's form: an npm package for a package name, a component that is not an npm package, the
+top-level component included, for `group:name`. A decision on a package name that matches nothing fails them in a BOM
+without npm packages too, unless the build declares bundled BOMs, that is `hivemqLicense.bundledBoms` names a file or a
+configuration, and the plugin configured the task, as it does `updateThirdPartyLicenses` and every `GenerateSbomTask`:
+the decision may then be for a bundled package, while a Java module id with a dot in place of the colon, which reads as
+a package name, fails every license task of a build without bundled BOMs. Every license task the plugin configures gets
+the extension's decisions, except the SBOM task of a frontend shipped as a folder, which takes none (see below), while
+`bundledBoms` reaches only `checkApprovedLicenses` and the SBOM tasks, and a second SBOM task may set it aside. So a
+decision on a bundled package fails neither `updateThirdPartyLicenses` nor an SBOM task without the frontend, and
+`checkApprovedLicenses`, which reads the BOM and every bundled BOM and so covers every decision the extension holds (one
+on a package of a frontend shipped as a folder goes on that frontend's own tasks), still fails on a decision that is
+stale or whose module id is mistyped.
 
 A module whose POM declares no license at all, or one only by a name CycloneDX maps to no SPDX id, cannot get a decision
 on an SPDX id, since it declares none to accept: it needs an `overriddenLicenses` entry on an approved id, or a decision
 on a `LicenseRef-` for terms of our own. Such a module under a license that is not approved needs a license review
 before it needs a build setting.
 
-Every `GenerateSbomTask` of the project gets the extension's decisions, like `generateSbom` (see A second SBOM of the
-same project), also one the build registers to read another BOM through its own `dependencyLicense`: such a task fails
-on a decision for a module that its BOM does not list, so it calls `licenseDecisions.set(...)` with the decisions its
-BOM needs, an empty map for none. A task the build registers for a pnpm report (see Custom License Tasks) gets neither
-the extension's decisions nor its overrides; it calls `decide` itself, with the package name in place of `group:name`,
-under the same rules, where what a package declares is its `license` field:
+Every `GenerateSbomTask` of the project but one that sets `componentName` gets the extension's decisions, like
+`generateSbom` (see A second SBOM of the same project), also one the build registers to read another BOM through its own
+`dependencyLicense`: such a task fails on a decision for a module that its BOM does not list, when the BOM holds modules
+of the decision's form (see above), so it calls `licenseDecisions.set(...)` with the decisions its BOM needs, an empty
+map for none. A report or check task the build registers for the npm packages of a frontend (see Custom License Tasks),
+like the SBOM task of a frontend shipped as a folder, which sets `componentName`, gets neither the extension's decisions
+nor its overrides; it calls `decide` itself, with the package name in place of `group:name`, under the same rules, where
+what a package declares is its license entries in the BOM that `pnpm sbom` writes, or its `license` field in pnpm's
+license list:
 
 ```kotlin
 tasks.named<com.hivemq.tools.license.gradle.UpdateThirdPartyLicensesTask>("updateThirdPartyLicensesFrontend") {
     decide("some-package", "LicenseRef-example", "why it may be used")
 }
 ```
+
+The packages that `bundledBoms` adds take the extension's decisions and overrides like the jar's dependencies, by
+package name as well (see A bundled frontend under generateSbom); a decision on one of them goes into the extension.
+Decisions and overrides for the packages of a frontend shipped as a folder go on its SBOM, report and check tasks
+instead (see A frontend shipped as a folder).
 
 #### Where license decisions live
 
@@ -236,24 +272,28 @@ hivemqLicense {
 
 ### checkApprovedLicenses
 
-Reads the CycloneDX BOM and validates that every dependency has a license from the approved list.
+Reads the CycloneDX BOM, with the packages of the BOMs in `bundledBoms` (see A bundled frontend under generateSbom),
+and validates that every dependency has a license from the approved list.
 The task fails if any dependency has an unapproved or unknown license, or lists several licenses the plugin has not
 reviewed (see Built-in expressions), unless a license decision covers it (see License decisions). One failure names the
-BOM file that was read, says when known whether this build produced it, restored it from the build cache or found it
-unchanged from an earlier build, and lists every offending dependency, so a BOM with several problems is fixed in one
-round. When the BOM records that a dependency's Maven metadata is incomplete (`cdx:maven:package:metadata-unresolved`;
-for a BOM supplied by hand through `dependencyLicense`, one written by CycloneDX Gradle plugin 3.5.0 or later), the
-entry says so and names the reason, to tell a POM that could not be read or completed apart from a POM that declares no
-license.
+BOM file that was read, with the bundled BOMs joined to it, says when known whether this build produced it, restored it
+from the build cache or found it unchanged from an earlier build, and lists every offending dependency, so a BOM with
+several problems is fixed in one round. When the BOM records that a dependency's Maven metadata is incomplete
+(`cdx:maven:package:metadata-unresolved`; for a BOM supplied by hand through `dependencyLicense`, one written by
+CycloneDX Gradle plugin 3.5.0 or later), the entry says so and names the reason, to tell a POM that could not be read
+or completed apart from a POM that declares no license.
 
 ### updateThirdPartyLicenses
 
 Reads the CycloneDX BOM and generates two report files in the configured `thirdPartyLicenseDirectory`.
-It validates licenses the same way as `checkApprovedLicenses` and fails on the same problems with the same message.
+It validates licenses the same way as `checkApprovedLicenses` and fails on the same problems with the same message, with
+two differences: it does not read `bundledBoms`, whose packages go into a report of their own (see A bundled frontend
+under generateSbom), and it fails on a license decision that matches nothing only as License decisions describes.
 - `licenses`: plaintext report (or `<prefix>licenses` if `outputFileNamePrefix` is set)
 - `licenses.html`: HTML report (or `<prefix>licenses.html` if `outputFileNamePrefix` is set)
 
-Both reports contain a table with the following columns: Module, Version, License ID, and License URL.
+Both reports contain a table with the following columns: Module, Version, License ID, and License URL, with one line per
+module and version, so a module the BOM holds in two versions has two lines.
 
 The `outputFileNamePrefix` property can be set to prefix the output file names, which is useful when generating multiple reports (e.g. backend and frontend) into the same directory.
 
@@ -262,8 +302,8 @@ The `outputFileNamePrefix` property can be set to prefix the output file names, 
 Writes `build/sbom/<sbomName>.cdx.json`, a CycloneDX JSON SBOM derived from the `generateDependencyBom` output.
 Nothing ships it by itself: add it to a distribution or image where the product is assembled, for example
 `from(tasks.named("generateSbom")) { into("sbom") }` in a `Zip` task. It validates licenses the same way as
-`checkApprovedLicenses` and fails on the same problems with the same message, so a build that ships the SBOM needs no
-separate license check.
+`checkApprovedLicenses` and fails on the same problems with the same message, a license decision that matches nothing
+only as License decisions describes, so a build that ships the SBOM needs no separate license check.
 
 The CycloneDX Gradle plugin writes a file that differs on every run (current time, random serial number, the CI run
 URL, a `vcs` reference taken from the `GIT_URL` variable or from the directory Gradle was started in), which changes
@@ -277,6 +317,8 @@ dependencies and timestamp:
   that does not fit a four-digit year, such as a `SOURCE_DATE_EPOCH` given in milliseconds.
 - `serialNumber` is a UUID computed from the content.
 - The `dependsOn` lists of the `dependencies` are sorted; CycloneDX already writes the entries sorted by `ref`.
+- The npm packages of a frontend are sorted by `bom-ref` (see A bundled frontend and A frontend shipped as a folder),
+  since `pnpm sbom` writes them in another order on every run.
 - The `build-system` external reference is dropped, and the `vcs` reference is the project's own `origin` remote, as
   `https://github.com/<org>/<repo>` for GitHub, with credentials removed; without a remote, or with one that is not an
   http(s) or ssh URL, it is left out. An scp-style remote `git@host:path` becomes `ssh://git@host/path`, the form
@@ -333,7 +375,7 @@ requires beyond CycloneDX's defaults:
 - A `compositions` entry declaring the dependency graph `complete`, or `incomplete` when the configurations the BOM is
   built from resolve a file dependency, such as a jar checked into the repository, or fail to resolve a module:
   CycloneDX leaves both out of the BOM, and `generateSbom` warns with the reasons. A build declares what the plugin
-  cannot see, such as a frontend that a separate build produces and the jar bundles, by adding a reason to
+  cannot see, such as content that a separate build produces and the jar bundles without a BOM, by adding a reason to
   `sbomIncompleteReasons`: the graph is then `incomplete` as well, and the task tells the declared reasons instead of
   warning about them. A file dependency counts no matter which project declares it: this one, or one it depends on, in
   this build or in an included build. `complete` refers to the dependency graph of the shipped artifact, without the
@@ -352,13 +394,13 @@ requires beyond CycloneDX's defaults:
 - Licenses: the entries CycloneDX wrote from the POM are the declared licenses. A component in a version the reports do
   not list keeps only those, tagged `declared`, unless a license decision covers its module: the license tasks check a
   decision against every version they read, so every version gets it as its concluded license, except an identified
-  component (see below), which gets a conclusion only in a version the reports list, since the reports list one version
-  per module and the license tasks read a provided module only when it is public. A component the plugin concludes
-  nothing for also loses the entries tagged `concluded` that the BOM carries, a concluded expression included, as
-  another tool or an earlier run may have written them, and has no license list when nothing else is left. Here and in
-  the two shapes below, a `bom-ref` on or inside an entry the SBOM drops goes with it, and `generateSbom` fails when any
-  value, an annotation's subject included, still equals it, naming where it sits. Any other component gets what this
-  plugin concludes, tagged `concluded`, in one of two shapes:
+  component (see below), which gets a conclusion only in a version the reports list, since the license tasks read a
+  provided module only when it is public. A component the plugin concludes nothing for also loses the entries tagged
+  `concluded` that the BOM carries, a concluded expression included, as another tool or an earlier run may have written
+  them, and has no license list when nothing else is left. Here and in the two shapes below, a `bom-ref` on or inside an
+  entry the SBOM drops goes with it, and `generateSbom` fails when any value, an annotation's subject included, still
+  equals it, naming where it sits. Any other component gets what this plugin concludes, tagged `concluded`, in one of
+  two shapes:
   - One SPDX expression naming every declared license, approved or not, when no override, license decision or built-in
     license covers the component and its declared licenses name more than one license: a declared expression that does,
     each license with an SPDX id, or a list of several licenses, which the plugin accepts only for a module with a
@@ -383,7 +425,8 @@ requires beyond CycloneDX's defaults:
 
 The file names and the completeness follow the configurations the BOM is built from: `runtimeClasspath` and the
 `additionalConfigurations`, which are the only ones `generateDependencyBom` reads; a gap declared in
-`sbomIncompleteReasons` makes the graph incomplete as well.
+`sbomIncompleteReasons` makes the graph incomplete as well. The packages of `bundledBoms` join the graph without file
+names.
 
 Known gaps: first-party components (the top-level component and the projects of this build and of included builds) carry
 no license, so a project dependency of a group that is not the build's own fails `generateSbom` like it fails
@@ -396,8 +439,12 @@ lists several licenses needs a built-in expression, which takes a plugin release
 on a `LicenseRef-` until then, because CycloneDX drops the POM's `<comments>` that may give the list a meaning other
 than a choice, while a POM list that CycloneDX writes as one expression passes as a declared expression, unreviewed (see
 Built-in expressions); files other than `.jar` and `.zip` get a file name but no executable, archive or structured
-property; and a component whose POM inherits `<organization>` and `<scm>` from a parent POM gets no creator, as
-described above.
+property; npm packages get no file name and none of those properties, since the frontend's bundler merges them into a
+few files of its own, and the SHA-512 of the package's npm tarball stands for the hash of its file; a frontend shipped
+as a folder gets the folder's path as its file name, without those properties (see A frontend shipped as a folder); a
+jar that bundles two separate frontend projects listing the same package version is not supported and fails, since
+one `pnpm sbom` run describes one frontend project and the packages two runs list clash (see A bundled frontend); and a
+component whose POM inherits `<organization>` and `<scm>` from a parent POM gets no creator, as described above.
 
 Deliberate deviations: the serial number is derived from the content, while CycloneDX recommends a new serial number
 for every generated BOM even when the content is unchanged; and the timestamp is `sbomTimestamp`, by default
@@ -434,12 +481,15 @@ still equals the `bom-ref` of something it left out, naming where it sits.
 
 The manufacturer fields, the license acknowledgements and the `source-distribution` reference exist from CycloneDX
 specification 1.6 on, which is what `generateDependencyBom` writes by default; `generateSbom` fails on a BOM that
-declares an older `specVersion`, or a major version other than 1.
+declares an older `specVersion`, or a major version other than 1, before it reads the bundled BOMs, which have to
+declare the BOM's version (see A bundled frontend).
 
 The guideline also asks for a SHA-512 hash of each component's file. CycloneDX writes the hashes of every resolved
 artifact, SHA-512 among them, to `components[].hashes`, and they stay there; projects of this build and of included
 builds, the top-level component among them, have no resolved artifact and so no hashes. The guideline's example
-places the hashes on a `distribution` reference with a download URL, which Gradle does not know.
+places the hashes on a `distribution` reference with a download URL, which Gradle does not know. `pnpm sbom` writes
+such a reference for each npm package, with the SHA-512 of its tarball, and `generateSbom` copies those hashes into the
+package's `hashes`, where a Maven component carries the hash of its file; the reference keeps them.
 
 The file is also available to other projects, or included builds, as the `sbomElements` variant (attribute
 `Category=sbom`):
@@ -460,18 +510,114 @@ dependencies {
 The variant exists only in projects with the `java` plugin. In other projects it would be their only variant with
 attributes, so Gradle would match their consumers against it instead of handing out the `default` configuration.
 
+#### A bundled frontend
+
+A jar that bundles a frontend built with pnpm lists the frontend's npm packages in its SBOM, and has their licenses
+checked, from the CycloneDX BOM that pnpm writes for the frontend. The frontend project runs
+`pnpm sbom --sbom-format cyclonedx --sbom-spec-version 1.6 --prod --out <file>` with pnpm 12 or later and offers the
+file as an artifact, under a consumable configuration with a `Category` attribute of its own, as shown for a second
+SBOM below. pnpm 11 writes each package under one parent, so the graph it writes is a tree instead of the packages'
+dependency graph: a file whose metadata names pnpm 11 or older as the tool that wrote it fails, while one that names no
+pnpm version, or a version the plugin cannot read, is taken. `--sbom-spec-version` must be passed, since pnpm defaults
+to CycloneDX 1.7, while the file has to declare the version of the jar's BOM, 1.6 by default. `--prod` keeps the
+production tree, which is what the frontend ships; without it, pnpm 12 also lists every package that only development
+dependencies bring in, with the scope `excluded`, and the plugin rejects a file with any component of that scope. The
+project that builds the jar resolves the file and passes it in `bundledBoms`, with the scope of the frontend's own
+packages in `ignoredGroupPrefixes` (see Own modules):
+
+```kotlin
+val frontendSbom by configurations.creating {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    attributes {
+        attribute(Category.CATEGORY_ATTRIBUTE, objects.named("frontend-sbom"))
+    }
+}
+dependencies {
+    frontendSbom(project(":frontend"))
+}
+hivemqLicense {
+    ignoredGroupPrefixes.add("@hivemq/")
+    bundledBoms.from(frontendSbom)
+}
+```
+
+`checkApprovedLicenses` and every `GenerateSbomTask` of the project but one that sets `componentName` (see A frontend
+shipped as a folder) read the files in `bundledBoms` next to the BOM, so a package under a license that is not approved
+fails them like any library. `updateThirdPartyLicenses` does not read them: the frontend's packages go into a report of
+their own, from the same file, through a task the build registers (see Custom License Tasks). The packages go by their
+package name, `@scope/name` or `name`, in every setting (see the npm packages under CycloneDX BOM):
+`overriddenLicenses`, `licenseDecisions`, `allowedArtifacts`, the start of the name in `ignoredGroupPrefixes`, and
+`licenseConflicts` in a product merge. A license decision on a bundled package goes into the extension, for
+`checkApprovedLicenses` and the SBOM tasks but the one of a frontend shipped as a folder, which takes none of the
+extension's decisions; `updateThirdPartyLicenses`, which does not read the package, leaves it alone while its BOM holds
+no npm package (see License decisions).
+
+Each file must have the shape `pnpm sbom` writes, or the task fails, naming the file and, for most problems, the command
+to write it with: an existing file, not a directory, holding one JSON object with `"bomFormat": "CycloneDX"` (pnpm's
+license list, which `pnpm licenses list --json` writes, is named as such, see pnpm License JSON), written by pnpm 12 or
+later as far as its metadata tells, a textual `specVersion` equal to the one the BOM declares, so a BOM without one, or
+with one that is not text, takes no bundled BOMs, and no top-level fields but those pnpm writes, `$schema`, `bomFormat`,
+`specVersion`, `serialNumber`, `version`, `metadata`, `components` and `dependencies`, as only the packages and their
+graph join the SBOM and a file that carries more, such as `compositions` or `vulnerabilities`, waits for a plugin
+release that reviews the field; until then, it is written with a pnpm release whose output does not carry the field. Its
+top-level component must be an npm package, with a `pkg:npm` purl and a `bom-ref`, without components nested in it, and
+must have a dependency entry, the only link from the packages to what ships them, without which they would join as
+orphans; `components`, when present, must be a JSON array of objects, and so must every `components` nested in one of
+them; every component, a nested one too, must have a `bom-ref` that no other component of the file carries, the
+top-level one included, as CycloneDX wants every `bom-ref` unique (the message names the first three that several
+carry), a `pkg:npm` purl and a textual `name` and `version`, and must not have the scope `excluded`; `dependencies` must
+be an array of objects, each with a textual `ref` and, when it has `dependsOn`, an array of text values there, and no
+other field, such as `provides`, as pnpm writes none; every `ref` and `dependsOn` target must name the top-level
+component or a component of the file, since a node without one would keep its package out of the license check. A
+`bom-ref` that the BOM, or a file joined before, holds already fails as well, naming the first three: one run of the
+command describes one frontend project, so the packages that two runs list clash, and a jar that bundles two frontend
+projects listing the same package version is not supported; the same file at two paths clashes the same way. A path in
+`bundledBoms` that does not exist fails the task, also when nothing else changed since a run that found the task up to
+date. Bundled BOMs join a CycloneDX BOM only, so a task whose own input is pnpm's license list fails when `bundledBoms`
+holds a file, and so does a task whose BOM has no `bom-ref` on its top-level component, which the packages would depend
+on, or no dependency entry for that component, as a BOM without a dependency graph from another tool has none: such a
+BOM states nothing about what the component depends on, so the SBOM could not declare its graph complete. The SBOM tasks
+check the BOM's own spec version (see generateSbom) before they read the bundled BOMs. A task that reads such a file as
+its own BOM, the report or check task of a frontend (see Custom License Tasks) or the SBOM task of a frontend shipped as
+a folder, checks its shape the same way, apart from comparing spec versions, as it does for every BOM whose top-level
+component is an npm package.
+
+The packages join the BOM flat: every entry of the file's `components`, with the components nested in it, goes into
+`components` after the jar's, and the file's dependency entries go into `dependencies`, which stay sorted by `ref`;
+nothing else of the file is taken, its metadata included. Several files join in an order that depends on their content
+alone, by the `bom-ref` of their top-level component, so the SBOM does not change when the build lists them in another
+order. The frontend's own package, the file's top-level component, is left out, as an internal own module is, and its
+direct dependencies become direct dependencies of the jar's top-level component, the artifact the frontend ships in; a
+`dependsOn` reference to it from another package is dropped, and any other reference from a package, to it or to
+something in it, fails, naming where it sits. From then on the packages are dependencies of the jar like any other.
+The internal ones, under `ignoredGroupPrefixes` and not in `allowedArtifacts`, are left out whatever license they
+declare, and what they bring in is attached to the package or the jar that depended on them, so with the setting above
+the SBOM names none of the frontend's internal `@hivemq/` packages, but lists the third-party packages they bring in.
+The others get their concluded licenses, a creator from their `website` or `vcs` reference and a `source-distribution`
+reference from the `vcs` one, as a library does, except that a creator taken from a `vcs` reference written as a git
+locator, `git+https://github.com/owner/repo.git`, is the web address after `git+`, while the references keep it; and
+they get the SHA-512 of their tarball copied into `hashes`, as described above. The `complete` composition covers them
+like the jar's dependencies, so bundled content that comes with a BOM needs no `sbomIncompleteReasons` entry. An SBOM of
+an artifact without the frontend calls `bundledBoms.setFrom()`, see A second SBOM of the same project.
+
 #### A second SBOM of the same project
 
 A project that ships its jar under a second file name, for example because an image renames it, needs a second SBOM,
 because BSI TR-03183-2 records one file name per component. The plugin configures every `GenerateSbomTask` of the
 project like `generateSbom`: the license options (`ignoredGroupPrefixes`, `allowedArtifacts`, `overriddenLicenses`,
-`licenseDecisions`), `providedModules`, `componentFileNames`, `incompleteReasons` and `declaredIncompleteReasons` as
-values that a task's `add` or `put` extends and its `set(...)` replaces, everything else as a convention that `set(...)`
-replaces. A second task therefore sets only what differs: for the renamed jar, the file name alone; a task for an
-artifact without the bundled content that `sbomIncompleteReasons` declares also calls
-`declaredIncompleteReasons.set(emptyList())`. A task's `add`, `put` or `set(...)` on a value must run after the plugin's
-own `set`, as it does in a task registered once the plugin is applied, like the one below; one that runs earlier is
-discarded.
+`licenseDecisions`), `providedModules`, `componentFileNames`, `incompleteReasons`, `declaredIncompleteReasons` and
+`bundledBoms` as values that a task's `add`, `put` or `from` extends and its `set(...)` or `setFrom(...)` replaces,
+everything else as a convention that `set(...)` replaces; a task that sets `componentName` describes no jar and gets
+none of the file name, the files of the jar's dependencies (`componentFileNames`), the two lists of reasons and the
+bundled BOMs, nor the extension's `overriddenLicenses` and `licenseDecisions` (see A frontend shipped as a folder). A
+second task therefore sets only what differs: for the renamed jar, the file name alone; a task for an artifact without
+the bundled content that `sbomIncompleteReasons` declares also calls `declaredIncompleteReasons.set(emptyList())`, and
+one for an artifact without the frontend that `bundledBoms` describes calls `bundledBoms.setFrom()`; the extension's
+decisions on that frontend's packages do not fail it while its BOM holds no npm package (see License decisions). A
+task's `add`, `put` or `set(...)` on a value must run after the plugin's own `set`, as it does in a task registered once
+the plugin is applied, like the one below; one that runs earlier is discarded. Likewise, a `bundledBoms.setFrom()` that
+runs before the plugin's `from` is undone by it.
 
 ```kotlin
 import com.hivemq.tools.license.gradle.sbom.GenerateSbomTask
@@ -481,9 +627,10 @@ val generateInitImageSbom by tasks.registering(GenerateSbomTask::class) {
 }
 ```
 
-It writes `build/sbom/<task name>/<sbomName>.cdx.json`: the file keeps the component's name, and the directory keeps
-two tasks from overwriting each other. `sbomElements` carries only the file of `generateSbom`, so a build that hands the
-second SBOM to other projects adds a consumable configuration with a `Category` attribute of its own:
+It writes `build/sbom/<task name>/<sbomName>.cdx.json`, or `<componentName>.cdx.json` in that directory for a task
+that sets `componentName` (see A frontend shipped as a folder): the file keeps the component's name, and the directory
+keeps two tasks from overwriting each other. `sbomElements` carries only the file of `generateSbom`, so a build that
+hands the second SBOM to other projects adds a consumable configuration with a `Category` attribute of its own:
 
 ```kotlin
 val initImageSbomElements by configurations.creating {
@@ -498,6 +645,63 @@ val initImageSbomElements by configurations.creating {
 
 On Gradle 8, which builds the artifacts of every visible configuration as part of `assemble`, the configuration also
 needs `isVisible = false`, or `assemble` writes that SBOM too.
+
+#### A frontend shipped as a folder
+
+A deliverable that ships a frontend as a folder of files, such as an extension zip with a `frontend/` folder next to
+the jar, describes the folder in an SBOM of its own, from the same `pnpm sbom` file (see A bundled frontend): a second
+`GenerateSbomTask` reads the file as its `dependencyLicense`, and `componentName` and `componentVersion` name what
+ships, since the file's top-level component is the frontend's own package. The file comes from a resolvable
+configuration such as `frontendSbom` of A bundled frontend, through its `elements`, which keep the dependency on the
+task that writes the file and resolve the configuration only when the task runs; `singleFile` would resolve it while
+the build is configured:
+
+```kotlin
+import com.hivemq.tools.license.gradle.sbom.GenerateSbomTask
+
+val generateFrontendSbom by tasks.registering(GenerateSbomTask::class) {
+    dependencyLicense.fileProvider(frontendSbom.elements.map { it.single().asFile })
+    ignoredGroupPrefixes.add("@hivemq/")
+    componentName.set("hivemq-kafka-extension-frontend")
+    componentVersion.set(project.version.toString())
+    artifactFileName.set("frontend/")
+}
+```
+
+It writes `build/sbom/<task name>/<componentName>.cdx.json`, here
+`build/sbom/generateFrontendSbom/hivemq-kafka-extension-frontend.cdx.json`; a `componentName` that is blank or contains
+`/` or `\` fails the build. The top-level component becomes the deliverable: an `application` with the given name and
+version and the `bom-ref` `<componentName>@<componentVersion>`, as the product of a merge has, and without a purl, since
+the frontend's own package is not what ships; nothing else of that package stays, and its dependency entry and the
+`dependsOn` targets naming it take the new `bom-ref`, which no component of the file may have already; a reference to
+that package that the plugin does not rewrite, such as a property value, fails the task. `artifactFileName`, which has
+no default in a task that sets `componentName`, gives the folder's path, with a trailing slash, as the top-level
+component's file name, which gets no executable, archive or structured property; without it the top-level component gets
+no file name. The packages are treated as in a bundled frontend: the frontend's internal packages, which
+`ignoredGroupPrefixes.add("@hivemq/")` makes own ones (a value, so it extends the extension's prefixes, and is not
+needed when the extension names the prefix already), are left out, the others get their concluded licenses, creator and
+tarball hash, and the graph is `complete`. The file must have the shape of a bundled BOM, apart from the spec version,
+which has to be CycloneDX 1.6 or a later 1.x like that of every BOM `generateSbom` reads. A task that sets
+`componentName` leaves out by itself what describes the jar: the default of `artifactFileName` (`sbomArtifactFileName`),
+the files of the jar's dependencies (`componentFileNames`), so that the task neither resolves the jar's classpath nor
+runs again when a Java dependency changes, the gaps the plugin detects in the jar's configurations
+(`incompleteReasons`), those that `sbomIncompleteReasons` declares (`declaredIncompleteReasons`) and the extension's
+`bundledBoms`, so it needs no `bundledBoms.setFrom()` in a project whose extension lists bundled BOMs; a value the task
+sets or adds still counts, but a frontend shipped as a folder bundles nothing, so the task fails when it adds a file to
+its `bundledBoms`. The task takes neither the extension's `licenseDecisions` nor its `overriddenLicenses`, which cover
+the jar and what it bundles, so a decision on a Java module or on a bundled package does not fail it, while a decision
+the build sets on the task fails it when it matches nothing, whatever its form. Decisions and overrides for the
+frontend's packages go on its SBOM, report and check tasks, through `decide` and `overriddenLicenses.put(...)` on each,
+rather than into the extension, where `checkApprovedLicenses`, which does not read this file, would fail on a decision.
+
+The task fails when only one of `componentName` and `componentVersion` is set or one of them is blank, when neither is
+set while the BOM's top-level component is an npm package, since the SBOM would name the frontend's own package
+instead of what ships, and when they are set for a BOM whose top-level component is not an npm package, such as the
+jar's, which names the deliverable itself. It also fails on a license problem like `checkApprovedLicenses`, which
+does not read this file; a second `CheckApprovedLicensesTask` on the same file checks the frontend's packages without
+writing an SBOM (see Custom License Tasks). In a product merge the part goes by its `componentName`, the name that
+`expectedParts` lists; `sbomElements` does not carry the file, which reaches a merge in the deliverable's `sbom/`
+folder or through a consumable configuration of its own, as shown for a second SBOM above.
 
 ### Product-level SBOMs
 
@@ -598,12 +802,13 @@ Entries for the same `bom-ref` whose concluded entries differ, compared as sets 
 fail the task like different digests do, naming the component, both parts and both conclusions: such parts were built
 with different plugin releases or license settings, and the product would otherwise state one part's conclusion for
 both. The remedy is to build the parts with the same settings. A prebuilt part that cannot be rebuilt without a release
-gets an entry in `licenseConflicts` instead, the module id `group:name` to the conclusion the product states, for every
-version of the module that has such a conflict, in one of two forms: the text of the expression a part concludes, or the
-ids of the license objects a part concludes (the name for one without an id), separated by commas in any order, so a
-license name that holds a comma cannot be given. The failure message tells the two apart, as in "the expression
-Apache-2.0 AND MIT" and "the licenses Apache-2.0, MIT"; an expression value matches only a part that concludes that
-expression, and a list of ids only a part that concludes exactly those license objects:
+gets an entry in `licenseConflicts` instead, the module id `group:name` (the package name for an npm package) to the
+conclusion the product states, for every version of the module that has such a conflict, in one of two forms: the text
+of the expression a part concludes, or the ids of the license objects a part concludes (the name for one without an
+id), separated by commas in any order, so a license name that holds a comma cannot be given. The failure message tells
+the two apart, as in "the expression Apache-2.0 AND MIT" and "the licenses Apache-2.0, MIT"; an expression value
+matches only a part that concludes that expression, and a list of ids only a part that concludes exactly those license
+objects:
 
 ```kotlin
 licenseConflicts.put("org.example:lib", "Apache-2.0, MIT")
@@ -738,7 +943,9 @@ on a component is copied as it is, although the patents it references live in `d
 
 ### Custom License Tasks
 
-You can register additional `UpdateThirdPartyLicensesTask` instances for non-Gradle dependency sources like pnpm:
+You can register additional `UpdateThirdPartyLicensesTask` instances for dependency sources other than Gradle, such as
+the npm packages of a frontend, read from the BOM that `pnpm sbom` writes, here through the `frontendSbom`
+configuration of A bundled frontend (see A frontend shipped as a folder for why `elements`):
 
 ```kotlin
 tasks.register("updateThirdPartyLicensesFrontend", com.hivemq.tools.license.gradle.UpdateThirdPartyLicensesTask::class.java) {
@@ -746,16 +953,32 @@ tasks.register("updateThirdPartyLicensesFrontend", com.hivemq.tools.license.grad
     description = "Generates frontend third-party license reports."
     projectName.set("My Frontend")
     outputFileNamePrefix.set("frontend-")
-    dependencyLicense.set(file("path/to/licenses-frontend.json"))
+    dependencyLicense.fileProvider(frontendSbom.elements.map { it.single().asFile })
     ignoredGroupPrefixes.set(setOf("@mycompany/"))
     outputDirectory.set(layout.projectDirectory.dir("src/distribution/third-party-licenses"))
 }
 ```
 
+The report lists one line per package version, as a frontend can ship a package in several versions. A
+`CheckApprovedLicensesTask` registered the same way checks the same file, for a frontend that `checkApprovedLicenses`
+does not read, such as one shipped as a folder (see A frontend shipped as a folder):
+
+```kotlin
+tasks.register("checkApprovedLicensesFrontend", com.hivemq.tools.license.gradle.CheckApprovedLicensesTask::class.java) {
+    group = "hivemq license"
+    description = "Validates that all frontend dependencies have approved licenses."
+    projectName.set("My Frontend")
+    dependencyLicense.fileProvider(frontendSbom.elements.map { it.single().asFile })
+    ignoredGroupPrefixes.set(setOf("@mycompany/"))
+}
+```
+
 Such a task starts with the extension's `allowedArtifacts`, so `add` extends it and `set` replaces it; the packages of
-the own scope are left out unless listed, and never fail the build, whatever license they declare. It does not get the
-extension's `overriddenLicenses` and `licenseDecisions`, but sets its own where it needs them, keyed by package name, a
-decision through the task's `decide` (see License decisions).
+the own scope are left out unless listed, and never fail the build, whatever license they declare. Like the SBOM task of
+a frontend shipped as a folder, it does not get the extension's `overriddenLicenses` and `licenseDecisions`, but sets
+its own where it needs them, keyed by package name, a decision through the task's `decide` (see License decisions). A
+file whose top-level component is an npm package has to have the shape of a bundled BOM, apart from comparing spec
+versions, so a file of the wrong shape, or one written without `--prod`, fails both tasks (see A bundled frontend).
 
 ## Input Formats
 
@@ -764,6 +987,27 @@ The plugin supports two input formats:
 ### CycloneDX BOM (default)
 
 The standard CycloneDX `bom.json` format generated by the CycloneDX Gradle Plugin. This is used automatically for Gradle/Maven dependencies.
+
+A component with a `pkg:npm` purl, as every component of the BOM that
+`pnpm sbom --sbom-format cyclonedx --sbom-spec-version 1.6 --prod` writes has, is an npm package; such a BOM is the
+input of a task the build registers (see Custom License Tasks and A frontend shipped as a folder) or joins the jar's BOM
+through `bundledBoms` (see A bundled frontend). An npm package goes by its package name, `@scope/name` or `name`, which
+the plugin takes from the purl, percent-decoded and without the version, qualifiers and subpath, because CycloneDX
+splits a scoped name into `group` and `name` and leaves an unscoped one without a group; a path segment that holds a
+malformed percent escape stays as written, and a scope whose slash is escaped, `%40scope%2Fname`, reads like
+`@scope/name`. The license settings (`overriddenLicenses`, `licenseDecisions`, `allowedArtifacts` and the
+`licenseConflicts` of a product merge) key it by that name, the reports list it by it, and the SBOM matches its
+concluded license by it while keeping its `group` and `name` as the BOM gives them; `ignoredGroupPrefixes` matches the
+start of the name, so `@mycompany/` names a scope. An own package is internal unless `allowedArtifacts` lists it,
+whatever license it declares, because internal frontend packages declare licenses too, so unlike a Maven module it never
+fails as an unlisted own module (see Own modules). The reports and the SBOM key a component by its module id and
+version, `name:version` for an npm package, so a component that is not an npm package under the same coordinates, a
+module without a group in a BOM from another tool, fails the license tasks, naming both, whatever the filters leave out:
+the two would share a license and a file name. A component without a group that is not an npm package, which no license
+task reads, gets no concluded license in the SBOM, only its file name when the build resolved one, as for a Gradle
+module with an empty group, which CycloneDX writes without a group. Components of one kind that share coordinates, such
+as an npm package with and without purl qualifiers, count as one module version, as Maven variants of a module that
+differ in their classifier alone do.
 
 A component may declare its licenses as single entries (`{ "license": { "id": "Apache-2.0" } }`) or as an SPDX
 expression (`{ "expression": "(CDDL-1.0 OR GPL-2.0-with-classpath-exception)" }`), which is what the CycloneDX Gradle
@@ -801,7 +1045,16 @@ Expressions follow these rules:
 
 ### pnpm License JSON
 
-The JSON output from `pnpm licenses list --json --prod`. The plugin auto-detects this format when the input file does not contain a `components` field. This is useful for frontend projects using pnpm as their package manager.
+The JSON output from `pnpm licenses list --json --prod`, superseded by the BOM that `pnpm sbom` writes for the same
+packages (see CycloneDX BOM). The plugin still reads it in 2.0.0, listing every version of a package, and a task that
+reads it says so in a lifecycle line that names the command whose BOM to pass instead; a later major release of the
+plugin will no longer read it. It takes no `bundledBoms`: a task whose input it is fails when that collection holds a
+file. The plugin auto-detects this format when the input file has neither `"bomFormat": "CycloneDX"` nor a `components`
+field: a JSON object whose every value is an array of packages, each an object with a textual `name` and, in `versions`,
+a non-empty array of text values, the versions pnpm installed, `{}` for no packages. A file that is neither such a list
+nor a CycloneDX BOM, such as an empty file, `null`, an array, the SPDX document `pnpm sbom --sbom-format spdx` writes or
+a list with a package whose `versions` is missing, empty or not an array of text, whose license would go unchecked,
+fails the license tasks, naming the file.
 
 For npm scoped packages (e.g. `@scope/package`), the scope is part of the package name with an empty group. The `ignoredGroupPrefixes` setting also matches against the package name when the group is empty, so `@mycompany/` will correctly ignore all packages under that scope.
 
@@ -920,7 +1173,9 @@ names the JSR-166 classes that its 2.x and 3.x jars bundle and 4.x ones no longe
 1. The plugin registers `generateDependencyBom`, the BOM task of the
    [CycloneDX Gradle Plugin](https://github.com/CycloneDX/cyclonedx-gradle-plugin), without applying that plugin; the
    task writes `build/license/bom.json` from `runtimeClasspath` and the `additionalConfigurations`.
-2. The three tasks, `checkApprovedLicenses`, `updateThirdPartyLicenses` and `generateSbom`, parse the generated BOM and resolve licenses using SPDX IDs, license name patterns, and URL-based matching; the first two also read pnpm JSON.
+2. The three tasks, `checkApprovedLicenses`, `updateThirdPartyLicenses` and `generateSbom`, parse the generated BOM and resolve licenses using SPDX IDs, license name patterns, and URL-based matching; the first two also read pnpm JSON, which the BOM of `pnpm sbom` supersedes.
+   `checkApprovedLicenses` and every `GenerateSbomTask` first join the npm packages of the BOMs in `bundledBoms` to the
+   BOM.
    `generateSbom` writes the resolved licenses as the concluded ones; when no override, license decision or built-in
    license covers the component and its declared licenses name more than one license, each with an SPDX form, it writes
    a single SPDX expression naming every one instead. A module whose BOM lists several licenses fails all three unless
@@ -928,7 +1183,7 @@ names the JSR-166 classes that its 2.x and 3.x jars bundle and 4.x ones no longe
    license; with a built-in expression it is resolved as if its POM declared that expression alone.
 3. Own modules, the ones under `ignoredGroupPrefixes`, are listed when `allowedArtifacts` names them and left out
    otherwise; a Maven module that declares a license, or whose metadata is incomplete, fails the build unless listed,
-   since internal modules declare none; projects of the build and pnpm packages never fail.
+   since internal modules declare none; projects of the build and npm packages never fail.
 
 ## Requirements
 

@@ -34,8 +34,10 @@ import java.io.File
 /**
  * Writes a reproducible CycloneDX SBOM, with the fields [SbomEnricher] adds, from the JSON BOM in [dependencyLicense];
  * see [SbomNormalizer]. Fails like `checkApprovedLicenses` on a license problem, writing no SBOM; leaves out the
- * internal modules ([OwnModules]) and the provided ones but for the first on each path, which stays identified. Every
- * instance gets the `generateSbom` defaults, so a second one sets only what differs, usually [artifactFileName].
+ * internal modules ([OwnModules]) and the provided ones but for the first on each path, which stays identified. The
+ * packages of the [bundledBoms] join the BOM's as dependencies of the top-level component. Every instance gets the
+ * `generateSbom` defaults, so a second one sets only what differs, usually [artifactFileName]; one that sets
+ * [componentName] gets none of those that describe the jar, nor the extension's license decisions and overrides.
  */
 @DisableCachingByDefault(because = "Rewriting one file is cheaper than a cache round trip")
 abstract class GenerateSbomTask : LicenseResolvingTask() {
@@ -66,33 +68,67 @@ abstract class GenerateSbomTask : LicenseResolvingTask() {
     @get:Input
     abstract val creator: Property<String>
 
-    /** File name of the shipped top-level artifact, left out of the SBOM when unknown. */
+    /**
+     * File name of the shipped top-level artifact, left out of the SBOM when unknown;
+     * `hivemqLicense.sbomArtifactFileName` by default, except for a task that sets [componentName], which describes no
+     * jar.
+     */
     @get:Input
     @get:Optional
     abstract val artifactFileName: Property<String>
 
-    /** `group:name:version` to file name of the resolved components, for the per-component file description. */
+    /**
+     * Name of what ships when the BOM's top-level component is an npm package, the frontend's own one, rather than the
+     * deliverable, as for a frontend shipped as a folder: the top-level component takes this name and
+     * [componentVersion], and the file is named after it. Set both or neither; a BOM of any other kind fails with them,
+     * and so do [bundledBoms] that the task adds, as a frontend shipped as a folder bundles nothing. A task that sets
+     * it gets none of the plugin's defaults for [artifactFileName], [componentFileNames], [incompleteReasons],
+     * [declaredIncompleteReasons] and [bundledBoms], which describe the jar, nor the extension's [licenseDecisions]
+     * and [overriddenLicenses], which cover the jar and what it bundles; it sets its own.
+     */
+    @get:Input
+    @get:Optional
+    abstract val componentName: Property<String>
+
+    /** Version of what ships, see [componentName]. */
+    @get:Input
+    @get:Optional
+    abstract val componentVersion: Property<String>
+
+    /**
+     * `group:name:version` to file name of the resolved components, for the per-component file description; empty by
+     * default for a task that sets [componentName].
+     */
     @get:Input
     abstract val componentFileNames: MapProperty<String, String>
 
     /**
      * Why the dependency graph is not complete, such as a file dependency or a module that could not be resolved,
-     * both of which CycloneDX leaves out of the BOM; empty means complete. Setting it leaves
-     * [declaredIncompleteReasons] alone.
+     * both of which CycloneDX leaves out of the BOM; empty means complete. The plugin finds them in the configurations
+     * the BOM is built from, except for a task that sets [componentName]. Setting it leaves [declaredIncompleteReasons]
+     * alone.
      */
     @get:Input
     abstract val incompleteReasons: ListProperty<String>
 
     /**
-     * Gaps the build declares because the plugin cannot detect them, such as a frontend the jar bundles from a separate
-     * build; `hivemqLicense.sbomIncompleteReasons` by default. Any of them makes the graph incomplete like
-     * [incompleteReasons] does, told with its text in place of the warning, and a blank one fails the task.
+     * Gaps the build declares because the plugin cannot detect them, such as content the jar bundles from a separate
+     * build that no BOM describes; `hivemqLicense.sbomIncompleteReasons` by default, empty for a task that sets
+     * [componentName]. Any of them makes the graph incomplete like [incompleteReasons] does, told with its text in
+     * place of the warning, and a blank one fails the task.
      */
     @get:Input
     abstract val declaredIncompleteReasons: ListProperty<String>
 
     @get:OutputFile
     abstract val outputFile: RegularFileProperty
+
+    /**
+     * True for a task that sets [componentName], a frontend shipped as a folder: it takes none of the extension's
+     * decisions, so every decision it holds is one the build set on it, and one that matches nothing is stale or
+     * mistyped. False otherwise, see [LicenseResolvingTask.reportsEveryUnusedDecision].
+     */
+    override fun reportsEveryUnusedDecision(): Boolean = componentName.isPresent
 
     @TaskAction
     protected fun run() {
@@ -114,12 +150,31 @@ abstract class GenerateSbomTask : LicenseResolvingTask() {
             // before the license resolver, so a file that is not a JSON object gets the reader's message, not the raw
             // one of the resolver; filter, enricher and normalizer then work on this one tree
             val root = BomJson.read(bomFile.readBytes())
-            val refsBefore = BomFilter.refsIn(root)
+            val deliverable = deliverableOf(root)
             // without the graph nobody can tell which provided components the shipped code depends on directly
             val hasProvided = BomFilter.components(root).any { BomFilter.moduleIdOf(it) in provided }
             val hasGraph = root.get("dependencies")?.let { it.isArray && !it.isEmpty } == true
             if (hasProvided && !hasGraph) {
                 throw SbomException("The BOM has no dependency graph, needed to identify the modules the host provides")
+            }
+            // before the join, which wants this spec version of the bundled BOMs, even one the enricher rejects
+            SbomEnricher.requireSpecVersion(root)
+            // the content the jar bundles joins first, so the filter, the enricher and the normalizer treat it alike
+            NpmBoms.joinFiles(root, bundledBoms.files)
+            // before the rename, which relies on its shape check of a frontend's BOM, and as it counts the frontend's
+            // own package among the kinds of module; a license problem fails as in checkApprovedLicenses, unwrapped
+            val resolved = try {
+                resolveJoinedLicenses(root).values
+            } catch (e: SbomException) {
+                // the shape check names the file already, so not wrapped in the message that names it again
+                throw GradleException(e.message.orEmpty(), e)
+            }
+            // before the rename, so that a reference to the frontend's own package cannot stay unnoticed either
+            val refsBefore = BomFilter.refsIn(root)
+            deliverable?.let { (name, version) ->
+                // after the shape check, so that its messages point into the file as pnpm wrote it
+                NpmBoms.sortComponents(root)
+                NpmBoms.replaceTopLevel(root, name, version)
             }
             // the shipped artifact contains nothing the host provides at runtime, so neither does its SBOM, except the
             // first provided component on each path: identified, so the host's SBOM continues from it (TR-03183-2 5.1)
@@ -136,8 +191,7 @@ abstract class GenerateSbomTask : LicenseResolvingTask() {
             requireNoDanglingReferences(
                 root, refsBefore, "something the SBOM leaves out, from a place the plugin does not rewrite"
             )
-            // fails on a license problem with the message of checkApprovedLicenses, which is not wrapped below
-            val concluded = ConcludedLicense.forComponents(resolveLicenses().values, root, identifiedRefs)
+            val concluded = ConcludedLicense.forComponents(resolved, root, identifiedRefs)
             val details = SbomDetails(
                 creatorName = creatorName.get(),
                 creator = creator.get(),
@@ -178,6 +232,56 @@ abstract class GenerateSbomTask : LicenseResolvingTask() {
                     declaredReasons.joinToString("; ")
             )
         }
+    }
+
+    /**
+     * The name and version of the deliverable, [componentName] and [componentVersion], when the top-level component of
+     * [root] is an npm package, the frontend's own one, which is not what ships; null for any other BOM, whose
+     * top-level component names the deliverable itself. Leaves the shape of a frontend's BOM to the license
+     * resolution, which checks it with [NpmBoms.requireShape], naming the file, before the top-level component is
+     * renamed. Throws [SbomException] when only one of the two is set or one is blank, naming which, when they are
+     * missing for a frontend's BOM or set for any other, and when [bundledBoms] holds a file next to them: a frontend
+     * shipped as a folder bundles nothing.
+     */
+    private fun deliverableOf(root: ObjectNode): Pair<String, String>? {
+        val name = componentName.orNull
+        val version = componentVersion.orNull
+        if ((name == null) != (version == null)) {
+            throw SbomException("Task '$path' sets only one of componentName and componentVersion: set both")
+        }
+        val blank = listOfNotNull(
+            "componentName".takeIf { name?.isBlank() == true },
+            "componentVersion".takeIf { version?.isBlank() == true },
+        )
+        if (blank.isNotEmpty()) {
+            throw SbomException(
+                "Task '$path' sets a blank ${blank.joinToString(" and ")}: set the name and version of the deliverable"
+            )
+        }
+        val topName = root.path("metadata").path("component").path("name").asText()
+        if (!NpmBoms.hasNpmRoot(root)) {
+            if (name == null) return null
+            throw SbomException(
+                "Task '$path' sets componentName and componentVersion, which name the deliverable of a BOM whose " +
+                    "top-level component is an npm package, but this BOM's is '$topName': remove them"
+            )
+        }
+        if (name == null || version == null) {
+            throw SbomException(
+                "The BOM's top-level component is the npm package '$topName', not what ships: set componentName and " +
+                    "componentVersion of task '$path' to the name and version of the deliverable"
+            )
+        }
+        // the plugin gives such a task none of hivemqLicense.bundledBoms, so these are the task's own
+        val bundled = bundledBoms.files
+        if (bundled.isNotEmpty()) {
+            throw SbomException(
+                "Task '$path' sets componentName, which names a frontend shipped as a folder, but its bundledBoms " +
+                    "holds ${bundled.joinToString { "'${it.absolutePath}'" }}: a frontend shipped as a folder " +
+                    "bundles nothing, so remove them from the task"
+            )
+        }
+        return name to version
     }
 
     /**

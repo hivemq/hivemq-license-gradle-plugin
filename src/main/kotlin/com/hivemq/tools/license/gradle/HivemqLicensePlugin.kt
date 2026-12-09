@@ -22,6 +22,7 @@ import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.artifacts.result.ResolvedComponentResult
 import org.gradle.api.artifacts.result.ResolvedDependencyResult
+import org.gradle.api.file.FileSystemLocation
 import org.gradle.api.provider.Provider
 import org.gradle.build.event.BuildEventsListenerRegistry
 import javax.inject.Inject
@@ -81,6 +82,8 @@ abstract class HivemqLicensePlugin @Inject constructor(
         }
 
         val provided = providedModules(project)
+        // the sources the build declares, not their files, so that nothing is resolved and no producer task runs
+        val declaresBundledBoms = project.providers.provider { extension.bundledBoms.from.isNotEmpty() }
 
         // the BOM as a convention, so a task a build script registers with its own BOM keeps it; the sets and maps as
         // values, so a script's add or put extends the extension's entries instead of discarding a convention
@@ -95,12 +98,14 @@ abstract class HivemqLicensePlugin @Inject constructor(
             overriddenLicenses.set(extension.overriddenLicenses)
             licenseDecisions.set(extension.licenseDecisions)
             providedModules.set(provided)
+            buildDeclaresBundledBoms.set(declaresBundledBoms)
         }
 
         project.tasks.register("checkApprovedLicenses", CheckApprovedLicensesTask::class.java).configure {
             group = TASK_GROUP
             description = "Validates that all dependencies have approved licenses."
             readLicensesFromBom()
+            bundledBoms.from(extension.bundledBoms)
         }
 
         project.tasks.register("updateThirdPartyLicenses", UpdateThirdPartyLicensesTask::class.java).configure {
@@ -121,6 +126,18 @@ abstract class HivemqLicensePlugin @Inject constructor(
         // every SBOM resolves the licenses like the other license tasks, so a license problem fails it the same way
         project.tasks.withType(GenerateSbomTask::class.java).configureEach {
             readLicensesFromBom()
+            // none for a frontend shipped as a folder (componentName), which bundles nothing; the elements keep the
+            // dependency on the tasks that write the files
+            val noFiles = componentName.map { emptySet<FileSystemLocation>() }
+            // as a value, so a task's from() extends it and setFrom() replaces it, as an SBOM of an artifact that
+            // does not bundle the content needs
+            bundledBoms.from(noFiles.orElse(extension.bundledBoms.elements))
+            // neither the extension's decisions nor its overrides for such a task: they cover the jar and what it
+            // bundles, while a folder's go on its own tasks; values again, so the task's decide or put extends them
+            val noDecisions = componentName.map { emptyMap<String, LicenseDecision>() }
+            licenseDecisions.set(noDecisions.orElse(extension.licenseDecisions))
+            val noOverrides = componentName.map { emptyMap<String, String>() }
+            overriddenLicenses.set(noOverrides.orElse(extension.overriddenLicenses))
         }
     }
 
