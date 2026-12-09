@@ -34,6 +34,8 @@ internal data class ProductDetails(
     val version: String,
     /** File name of the deliverable, null when it has none, such as a Docker image. */
     val artifactFileName: String?,
+    /** The license of the product, written on its top-level component; null when the build names none. */
+    val license: OwnLicense? = null,
     /** Name of the organisation that created the SBOM and ships the product, e.g. "HiveMQ GmbH". */
     val creatorName: String,
     /** Email address or http(s) URL of that organisation. */
@@ -219,7 +221,7 @@ internal object SbomMerger {
         requireHostParts(sorted, product)
 
         val components = TreeMap<String, Owned>()
-        val promoted = sorted.mapTo(hashSetOf()) { it.ref }
+        val primaries = sorted.mapTo(hashSetOf()) { it.ref }
         // every top-level component first, so that a library of another part with the same bom-ref cannot replace it
         for (part in sorted) {
             components[part.ref]?.let { other ->
@@ -235,7 +237,7 @@ internal object SbomMerger {
         for (part in sorted) {
             (part.root.get("components") as? ArrayNode)?.forEach { component ->
                 val copy = (component as? ObjectNode ?: return@forEach).deepCopy()
-                if (copy.get("bom-ref")?.asText() in promoted) dropBuildSystemReference(copy)
+                if (copy.get("bom-ref")?.asText() in primaries) dropBuildSystemReference(copy)
                 add(components, part.source, copy)
             }
         }
@@ -252,7 +254,7 @@ internal object SbomMerger {
         settleReplaced(components, sorted, gaps.replacements)
         // after the drop, so that a component the product leaves out neither needs licenseConflicts nor clashes
         requireAgreeingHashes(components)
-        val warnings = concludeLicenses(components, product.licenseConflicts)
+        val warnings = concludeLicenses(components, product.licenseConflicts, primaries)
         requireUniqueNestedRefs(components, product)
 
         val declared = product.declaredIdentifiedGapReasons.isNotEmpty()
@@ -401,7 +403,7 @@ internal object SbomMerger {
     }
 
     /**
-     * Removes the `build-system` references of [component], a promoted top-level component or another part's entry for
+     * Removes the `build-system` references of [component], a part's top-level component or another part's entry for
      * it, and the list when none is left: they point at the CI run that built the part, which changes without the part
      * changing. Called before [unite], so that a CI reference alone cannot win the field over what another part lists.
      */
@@ -672,9 +674,14 @@ internal object SbomMerger {
      * entry whose conclusion [licenseConflicts] gives for the module wins (see [Conclusion.matches]); the merge fails
      * without such an entry, when no entry's conclusion matches it, and on an entry for a module whose parts do not
      * conclude differently. Returns a warning for every license object that an entry concluding what stands gives
-     * another URL than the standing entry, see [differentUrls].
+     * another URL than the standing entry, see [differentUrls]; [primaries] are the `bom-ref`s of the parts' top-level
+     * components.
      */
-    private fun concludeLicenses(components: Map<String, Owned>, licenseConflicts: Map<String, String>): List<String> {
+    private fun concludeLicenses(
+        components: Map<String, Owned>,
+        licenseConflicts: Map<String, String>,
+        primaries: Set<String>,
+    ): List<String> {
         val settled = mutableSetOf<String>()
         val warnings = mutableListOf<String>()
         for ((ref, owned) in components) {
@@ -698,7 +705,9 @@ internal object SbomMerger {
                 )
             }
             val agreeing = owned.conclusions.filter { it !== standing && it.sameAs(standing) }
-            warnings += differentUrls(ref, standing, agreeing)
+            // a part's top-level component was added first, so its own statement is the entry that stayed
+            val ownStatement = ref in primaries && standing.entry === owned.node
+            warnings += differentUrls(ref, standing, agreeing, ownStatement)
             if (standing.entry === owned.node) continue
             owned.node.set<JsonNode>("licenses", standing.entry.get("licenses").deepCopy())
             owned.fieldSources["licenses"] = standing.source
@@ -717,17 +726,34 @@ internal object SbomMerger {
     /**
      * A warning for every license object that one of the [agreeing] conclusions for [ref], which conclude what the
      * [standing] one does, gives another URL than [standing], a missing one included, as two builds that decide one
-     * `LicenseRef-` with different URLs do. The product keeps the URL of [standing]: the license is the same and only
-     * the link to its terms differs, which `licenseConflicts` does not settle and the build files of the parts have to
-     * align, a prebuilt part at its next release.
+     * `LicenseRef-` with different URLs do, or a part that states its own license with another URL than a part that
+     * lists that part's top-level component as a dependency. The product keeps the URL of [standing]: the license is
+     * the same and only the link to its terms differs, which `licenseConflicts` does not settle and the build files of
+     * the parts have to align, a prebuilt part at its next release. When [ownStatement], [standing] being what the part
+     * whose top-level component [ref] is states for it, the remedy is to give the other part the owner's URL, and there
+     * is no warning when the other gives no URL, as an elected or built-in license does: only the owning part knows the
+     * URL of its own terms.
      */
-    private fun differentUrls(ref: String, standing: Conclusion, agreeing: List<Conclusion>): List<String> =
+    private fun differentUrls(
+        ref: String,
+        standing: Conclusion,
+        agreeing: List<Conclusion>,
+        ownStatement: Boolean,
+    ): List<String> =
         agreeing.flatMap { other ->
-            standing.urls.filter { (license, url) -> other.urls[license] != url }.map { (license, url) ->
-                "concludes '$license' for '$ref' with ${describeUrl(url)} from '${standing.source}', while " +
-                    "'${other.source}' gives ${describeUrl(other.urls[license])}; give it the same URL in the builds " +
-                    "of both parts: the url of the license decision behind it, or none"
-            }
+            standing.urls
+                .filter { (license, url) -> other.urls[license] != url }
+                .filterNot { (license, _) -> ownStatement && other.urls[license] == null }
+                .map { (license, url) ->
+                    val remedy = if (ownStatement) {
+                        "give '${other.source}' the URL '${standing.source}' states for its own component"
+                    } else {
+                        "give it the same URL in the builds of both parts: the url of the license decision behind " +
+                            "it, or none"
+                    }
+                    "concludes '$license' for '$ref' with ${describeUrl(url)} from '${standing.source}', while " +
+                        "'${other.source}' gives ${describeUrl(other.urls[license])}; $remedy"
+                }
         }
 
     /** A license URL as the messages write it. */
@@ -830,6 +856,8 @@ internal object SbomMerger {
         primary.put("version", product.version)
         primary.set<JsonNode>("manufacturer", SbomEnricher.manufacturer(product.creatorName, product.creator))
         product.artifactFileName?.let { SbomEnricher.describeFile(primary, it) }
+        // on the product alone, as a part may be under other terms, such as an open-source extension in the ZIP
+        product.license?.writeTo(primary)
         // after the component, the order the enricher leaves in the metadata of one project
         metadata.set<JsonNode>("manufacturer", SbomEnricher.manufacturer(product.creatorName, product.creator))
         val componentList = root.putArray("components")

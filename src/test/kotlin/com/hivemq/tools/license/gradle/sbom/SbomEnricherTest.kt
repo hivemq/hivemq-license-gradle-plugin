@@ -68,6 +68,20 @@ class SbomEnricherTest {
     private fun deciding(license: String, url: String? = null) =
         details.copy(concludedLicenses = mapOf("org.example:lib:1.0" to ConcludedLicense.Decided(license, url)))
 
+    /** The Subscription Agreement with its URL and text, as the license of the build's own component. */
+    private val subscriptionAgreement = OwnLicense(
+        "LicenseRef-HiveMQ-Subscription-Agreement",
+        "https://www.hivemq.com/legal/subscription-agreement",
+        "HiveMQ Subscription Agreement, unless you have a signed agreement with HiveMQ",
+    )
+
+    /** [bom] with [licenses], the text of a JSON array, as the `licenses` of its top-level component. */
+    private fun bomWithOwnLicenses(licenses: String): ByteArray {
+        val root = BomJson.read(bom())
+        (root["metadata"]["component"] as ObjectNode).set<JsonNode>("licenses", mapper.readTree(licenses))
+        return mapper.writeValueAsBytes(root)
+    }
+
     /**
      * `org.example:lib` 1.0 declaring Apache-2.0 and concluding [concluded], a license object as text, as a BOM that a
      * tool already enriched carries it.
@@ -1015,6 +1029,15 @@ class SbomEnricherTest {
     }
 
     @Test
+    fun `leaves the licenses of the top-level component alone when the build gives none`() {
+        val declared = """[ { "license": { "id": "Apache-2.0" } } ]"""
+
+        val component = enrich(bomWithOwnLicenses(declared))["metadata"]["component"]
+
+        assertThat(component["licenses"]).isEqualTo(mapper.readTree(declared))
+    }
+
+    @Test
     fun `removes a concluded license the BOM carries from a component it concludes nothing for`() {
         val bom = bom(alreadyConcluding("""{ "id": "MIT", "acknowledgement": "concluded" }"""))
 
@@ -1106,6 +1129,17 @@ class SbomEnricherTest {
 
         // a CycloneDX 1.6 license list cannot hold them next to an expression, which names every alternative anyway
         assertThat(lib["licenses"]).isEqualTo(concludedChoiceList)
+    }
+
+    @Test
+    fun `replaces the licenses of the top-level component by the license the build gives it`() {
+        val input = bomWithOwnLicenses("""[ { "license": { "id": "MIT" } }, { "expression": "MIT OR ISC" } ]""")
+
+        val component = enrich(input, details.copy(license = subscriptionAgreement))["metadata"]["component"]
+
+        // the license the build states for its own component is the one that counts, whatever the BOM gave before
+        assertThat(component["licenses"].map { it["license"]["name"].asText() })
+            .containsExactly("LicenseRef-HiveMQ-Subscription-Agreement", "LicenseRef-HiveMQ-Subscription-Agreement")
     }
 
     @Test
@@ -1241,12 +1275,56 @@ class SbomEnricherTest {
     }
 
     @Test
+    fun `writes a deprecated SPDX id of the top-level component in its current form`() {
+        val gpl = OwnLicense("gpl-2.0", "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html")
+
+        val component = enrich(with = details.copy(license = gpl))["metadata"]["component"]
+
+        // the form a license decision gets too, in the letter case of the SPDX license list
+        assertThat(component["licenses"].map { it["license"]["id"].asText() })
+            .containsExactly("GPL-2.0-only", "GPL-2.0-only")
+    }
+
+    @Test
     fun `writes several concluded licenses without an expression as one license each`() {
         // the shape a component keeps when its declared licenses give no SPDX expression
         val dual = enrich().component("dual")
 
         assertThat(dual["licenses"].map { it["license"]["id"].asText() to it["license"]["acknowledgement"].asText() })
             .containsExactly("CDDL-1.1" to "declared", "MIT" to "concluded", "ISC" to "concluded")
+    }
+
+    @Test
+    fun `writes the license of the top-level component as its declared and its concluded license`() {
+        val apache = OwnLicense("Apache-2.0", "https://www.apache.org/licenses/LICENSE-2.0")
+
+        val component = enrich(with = details.copy(license = apache))["metadata"]["component"]
+
+        val expected = """
+            [
+              { "license": {
+                "id": "Apache-2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "acknowledgement": "declared"
+              } },
+              { "license": {
+                "id": "Apache-2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "acknowledgement": "concluded"
+              } }
+            ]
+        """
+        assertThat(component["licenses"]).isEqualTo(mapper.readTree(expected))
+    }
+
+    @Test
+    fun `writes the license text of the top-level component into both license objects as plain text`() {
+        val component = enrich(with = details.copy(license = subscriptionAgreement))["metadata"]["component"]
+
+        val texts = component["licenses"].map { it["license"]["text"] }
+        val expected = """
+            {
+              "contentType": "text/plain",
+              "content": "HiveMQ Subscription Agreement, unless you have a signed agreement with HiveMQ"
+            }
+        """
+        assertThat(texts).containsExactly(mapper.readTree(expected), mapper.readTree(expected))
     }
 
     // --- References ---
@@ -1400,6 +1478,16 @@ class SbomEnricherTest {
     }
 
     @Test
+    fun `is idempotent for the license of the top-level component`() {
+        val licensed = details.copy(license = subscriptionAgreement)
+        val once = SbomEnricher.enrich(BomJson.read(bom()), licensed)
+
+        val twice = SbomEnricher.enrich(once.deepCopy(), licensed)
+
+        assertThat(twice.toString()).isEqualTo(once.toString())
+    }
+
+    @Test
     fun `is idempotent with compositions of the BOM's own`() {
         val incomplete = details.copy(incompleteReasons = listOf(FILE_DEPENDENCY))
         val once = SbomEnricher.enrich(BomJson.read(withOwnCompositions()), incomplete)
@@ -1423,6 +1511,7 @@ class SbomEnricherTest {
     fun `writes a document that is valid for the spec version it declares`() {
         val cddl = concluding("CDDL-1.1")
         val publicDomain = concluding("Public Domain")
+        val apache = OwnLicense("Apache-2.0", "https://www.apache.org/licenses/LICENSE-2.0")
         val variants = mapOf(
             "default" to (bom() to details),
             "email creator" to (bom() to details.copy(creator = "security@example.com")),
@@ -1450,6 +1539,9 @@ class SbomEnricherTest {
                 (bom() to deciding("LicenseRef-example-commercial", "https://example.com/terms")),
             "decided license reference without a URL" to (bom() to deciding("LicenseRef-example-commercial")),
             "decided license next to a declared expression" to (bom(EXPRESSION_COMPONENT) to deciding("CDDL-1.0")),
+            "license of the top-level component" to (bom() to details.copy(license = apache)),
+            "license of the top-level component with a text" to
+                (bom() to details.copy(license = subscriptionAgreement)),
         )
 
         for ((name, variant) in variants) {

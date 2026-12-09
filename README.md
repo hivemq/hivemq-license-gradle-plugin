@@ -66,11 +66,14 @@ The `hivemqLicense` extension provides the following properties:
 | `sbomTimestamp`              | `Property<Instant>`                    | see `generateSbom`                  | No       | `metadata.timestamp` of that SBOM                                      |
 | `sbomCreatorName`            | `Property<String>`                     | `HiveMQ GmbH`                       | No       | Name of the organisation that creates the SBOM and ships the component |
 | `sbomCreator`                | `Property<String>`                     | `security@hivemq.com`               | No       | Email address or http(s) URL of that organisation, or the build fails  |
+| `sbomLicenseName`            | `Property<String>`                     | -                                   | No       | License of the top-level component: an SPDX id or a `LicenseRef-`      |
+| `sbomLicenseUrl`             | `Property<String>`                     | -                                   | No       | Absolute http(s) URL of that license's terms, or the build fails       |
+| `sbomLicenseText`            | `Property<String>`                     | -                                   | No       | Text of those terms, written with the license; needs the name          |
 | `sbomArtifactFileName`       | `Property<String>`                     | `jar` or `shadowJar` file name      | No       | Top-level component's file name; the default needs the `java` plugin   |
 | `sbomIncompleteReasons`      | `ListProperty<String>`                 | `[]`                                | No       | Gaps the plugin cannot detect, e.g. a bundled frontend                 |
 
 `sbomTimestamp`, `sbomCreatorName` and `sbomCreator` also apply to every `MergeSbomsTask`, see
-[Product-level SBOMs](#product-level-sboms).
+[Product-level SBOMs](#product-level-sboms); the `sbomLicense*` properties do not, as a product sets its license itself.
 
 `decide(module, license, reason)`, or `decide(module, license, reason, url)`, adds an entry to `licenseDecisions`, on
 the extension as on every license task, so that a build script never constructs a `LicenseDecision` itself, see [License
@@ -316,6 +319,23 @@ requires beyond CycloneDX's defaults:
 - The creator of the SBOM and of the component, as `metadata.manufacturer` and `metadata.component.manufacturer`,
   from `sbomCreatorName` and `sbomCreator` (an email address becomes a contact, a URL stays a URL); a manufacturer
   configured through `generateDependencyBom.organizationalEntity` is replaced.
+- The license of the top-level component, the build's own, from `sbomLicenseName`, `sbomLicenseUrl` and
+  `sbomLicenseText`: two license objects with the same content, one tagged `declared` and one tagged `concluded`, in
+  place of any licenses the BOM gives that component. BSI TR-03183-2 maps its required "distribution licence", the one a
+  licensee may use the component under, to `concluded`, and the creator's "original licence" to `declared`; a component
+  that its supplier both creates and licenses has one license for the two. BSI TR-03183-2 section 6.1 names a license by
+  its SPDX id or, for other terms, by a `LicenseRef-`: an SPDX license id such as `Apache-2.0` is written as the `id` in
+  its current form, a deprecated id such as `GPL-2.0` replaced by `GPL-2.0-only` as for a license decision, and in the
+  letter case of the SPDX license list; terms without an SPDX id are named `LicenseRef-` followed by letters, digits,
+  `.` and `-`, such as `LicenseRef-HiveMQ-Subscription-Agreement`, written as the `name`, since CycloneDX takes nothing
+  but SPDX ids as `id`. The text, when set, goes into both objects as
+  `"text": { "contentType": "text/plain", "content": "..." }` and gives the terms, or a statement of them. Name and URL
+  go together: one of the two alone, a text without a name, a blank name or text, an SPDX license exception, a name of
+  another form (an id that stands for a license with an exception, such as `GPL-2.0-with-classpath-exception`, included)
+  and a URL that is not an absolute http(s) URL fail the task. A `GenerateSbomTask` sets its own through `licenseName`,
+  `licenseUrl` and `licenseText`; it takes the project's URL and text only while its `licenseName` is `sbomLicenseName`,
+  so a task under other terms sets name and URL, and the text if any, itself. Without a name the plugin writes no
+  license on the top-level component, which keeps the licenses the BOM gives it, if any.
 - Per component: the file name and whether it is executable, an archive and structured
   (`bsi:component:filename`, `bsi:component:executable`, `bsi:component:archive`, `bsi:component:structured`),
   from the resolved artifact; a JAR counts as an executable, structured archive, a ZIP as a non-executable one, and a
@@ -355,10 +375,11 @@ requires beyond CycloneDX's defaults:
   component (see below), which gets a conclusion only in a version the reports list, since the reports list one version
   per module and the license tasks read a provided module only when it is public. A component the plugin concludes
   nothing for also loses the entries tagged `concluded` that the BOM carries, a concluded expression included, as
-  another tool or an earlier run may have written them, and has no license list when nothing else is left. Here and in
-  the two shapes below, a `bom-ref` on or inside an entry the SBOM drops goes with it, and `generateSbom` fails when any
-  value, an annotation's subject included, still equals it, naming where it sits. Any other component gets what this
-  plugin concludes, tagged `concluded`, in one of two shapes:
+  another tool or an earlier run may have written them, and has no license list when nothing else is left; this does not
+  apply to the top-level component, which keeps its entries unless `licenseName` replaces them (see the license of the
+  top-level component above). Here and in the two shapes below, a `bom-ref` on or inside an entry the SBOM drops goes
+  with it, and `generateSbom` fails when any value, an annotation's subject included, still equals it, naming where it
+  sits. Any other component gets what this plugin concludes, tagged `concluded`, in one of two shapes:
   - One SPDX expression naming every declared license, approved or not, when no override, license decision or built-in
     license covers the component and its declared licenses name more than one license: a declared expression that does,
     each license with an SPDX id, or a list of several licenses, which the plugin accepts only for a module with a
@@ -385,19 +406,20 @@ The file names and the completeness follow the configurations the BOM is built f
 `additionalConfigurations`, which are the only ones `generateDependencyBom` reads; a gap declared in
 `sbomIncompleteReasons` makes the graph incomplete as well.
 
-Known gaps: first-party components (the top-level component and the projects of this build and of included builds) carry
-no license, so a project dependency of a group that is not the build's own fails `generateSbom` like it fails
-`checkApprovedLicenses` unless an override names it (a project of an own group is internal and left out, a public HiveMQ
-one is listed as Apache-2.0, any other public one needs the override); an override, a license decision or a built-in
-license gives a single license, so a component it covers gets that license alone as concluded, even when the library
-offers a choice; a declared expression that names a license without an SPDX id, such as `Public Domain OR MIT`, gets one
-concluded object per elected license instead of the single SPDX expression BSI TR-03183-2 shows; a module whose BOM
-lists several licenses needs a built-in expression, which takes a plugin release, or an override or a license decision
-on a `LicenseRef-` until then, because CycloneDX drops the POM's `<comments>` that may give the list a meaning other
-than a choice, while a POM list that CycloneDX writes as one expression passes as a declared expression, unreviewed (see
-Built-in expressions); files other than `.jar` and `.zip` get a file name but no executable, archive or structured
-property; and a component whose POM inherits `<organization>` and `<scm>` from a parent POM gets no creator, as
-described above.
+Known gaps: the top-level component carries a license when the build sets `sbomLicenseName` or the task's `licenseName`,
+and otherwise keeps the licenses the BOM gave it, if any; the other first-party components, the projects of this build
+and of included builds, carry none, so a project dependency of a group that is not the build's own fails `generateSbom`
+like it fails `checkApprovedLicenses` unless an override names it (a project of an own group is internal and left out, a
+public HiveMQ one is listed as Apache-2.0, any other public one needs the override); an override, a license decision or
+a built-in license gives a single license, so a component it covers gets that license alone as concluded, even when the
+library offers a choice; a declared expression that names a license without an SPDX id, such as `Public Domain OR MIT`,
+gets one concluded object per elected license instead of the single SPDX expression BSI TR-03183-2 shows; a module whose
+BOM lists several licenses needs a built-in expression, which takes a plugin release, or an override or a license
+decision on a `LicenseRef-` until then, because CycloneDX drops the POM's `<comments>` that may give the list a meaning
+other than a choice, while a POM list that CycloneDX writes as one expression passes as a declared expression,
+unreviewed (see Built-in expressions); files other than `.jar` and `.zip` get a file name but no executable, archive or
+structured property; and a component whose POM inherits `<organization>` and `<scm>` from a parent POM gets no creator,
+as described above.
 
 Deliberate deviations: the serial number is derived from the content, while CycloneDX recommends a new serial number
 for every generated BOM even when the content is unchanged; and the timestamp is `sbomTimestamp`, by default
@@ -526,6 +548,9 @@ val mergePlatformZipSbom by tasks.registering(MergeSbomsTask::class) {
     productName.set("hivemq-platform")
     productVersion.set(project.version.toString())
     artifactFileName.set(buildPlatformZip.flatMap { it.archiveFileName })
+    productLicenseName.set("LicenseRef-HiveMQ-Subscription-Agreement")
+    productLicenseUrl.set("https://www.hivemq.com/legal/subscription-agreement")
+    productLicenseText.set("HiveMQ Subscription Agreement, unless you have a signed agreement with HiveMQ")
     sboms.from(
         platformSboms,
         zipTree(dnsZip.elements.map { it.single().asFile }).matching { include("**/sbom/*.cdx.json") },
@@ -543,11 +568,24 @@ repository needs nothing.
 
 The plugin applies the `sbomTimestamp`, `sbomCreatorName` and `sbomCreator` conventions, the project's `origin` remote
 and the output `build/sbom/<task name>/<productName>.cdx.json` to every instance, so the registration sets the files,
-the product name and its version; `artifactFileName`, `expectedParts`, `hostParts`, `licenseConflicts` and
-`declaredIdentifiedGapReasons` are optional, although a deliverable that ships a host with what it hosts needs
-`hostParts` (see below). The conventions come from the plugin, so the project that registers the task must apply it
-(`id("com.hivemq.tools.license")`); that also registers the plugin's other tasks in that project, which stay unused
-there.
+the product name and its version; `artifactFileName`, `productLicenseName` with `productLicenseUrl` and
+`productLicenseText`, `expectedParts`, `hostParts`, `licenseConflicts` and `declaredIdentifiedGapReasons` are optional,
+although a deliverable that ships a host with what it hosts needs `hostParts` (see below). The conventions come from the
+plugin, so the project that registers the task must apply it (`id("com.hivemq.tools.license")`); that also registers the
+plugin's other tasks in that project, which stay unused there.
+
+`productLicenseName`, `productLicenseUrl` and `productLicenseText` give the license of the product, written on its
+top-level component under the rules and in the shape of the license `generateSbom` writes for the top-level component
+of a project (see the license entry under generateSbom), such as `LicenseRef-HiveMQ-Subscription-Agreement` with its
+text in the example. Unlike the license inputs of a `GenerateSbomTask`, the three have no default: the `sbomLicense*`
+properties of `hivemqLicense` are the license of the project's own component, and a product may be under other terms
+than the project that assembles it, so each merge task sets its product's license itself.
+
+The merge copies the product's license onto no part, because a deliverable can bundle parts under other terms, such as
+open-source extensions under Apache-2.0 in a platform ZIP: each part states its own license on its top-level
+component, which `generateSbom` writes from the `sbomLicense*` settings of the part's build, and the product keeps it as
+the part wrote it. A part whose SBOM gives its top-level component no license has none in the product either, unless
+another part lists the same component with licenses.
 
 The directory named after the task, the rule a second `GenerateSbomTask` follows as well, keeps two merges of the same
 product from writing one file, such as those of a ZIP and of an image that both ship `hivemq-platform.cdx.json`, and
@@ -613,11 +651,15 @@ licenseConflicts.put("org.example:other", "EPL-2.0 OR GPL-2.0-only WITH Classpat
 The product then keeps the whole `licenses` list of the part whose conclusion matches. The task fails when no part's
 conclusion matches the entry, and on an entry for a module whose parts conclude no different licenses in this merge, so
 that an entry does not outlive the conflict it settles. Entries that conclude what stands but give a license object
-another URL, a URL in one and none in the other included, as builds that decide one `LicenseRef-` with different URLs
-do, do not fail the task: the product keeps the URL of the first part, by name, whose conclusion stands, and the task
-warns, naming the license and both URLs. The remedy is to give the license the same URL in the builds of the parts: the
-url of the license decision behind it, or none (a prebuilt part at its next release); `licenseConflicts` has no say,
-since the license is the same.
+another URL, a URL in one and none in the other included, except where the last sentence of this paragraph applies, as
+builds that decide one `LicenseRef-` with different URLs do, do not fail the task: the product keeps the URL of the
+owning part when the component is a part's own top-level component that states its license, otherwise of the first part,
+by name, whose conclusion stands, and the task warns, naming the license and both URLs. Where the owning part's
+statement stands, the remedy is to give the other part the URL the owning part states; otherwise it is to give the
+license the same URL in the builds of the parts: the url of the license decision behind it, or none (a prebuilt part at
+its next release). `licenseConflicts` has no say, since the license is the same. Where a part's own license on its
+top-level component and what another part concludes for that component agree but the other part gives no URL, as an
+elected or built-in license does, the task does not warn, since only the owning part can know that URL.
 
 The `compositions` entry of the product is `complete` over its whole graph when every part counts as complete and every
 name in `expectedParts` contributed a file. A part counts as complete when every `compositions` entry of its SBOM that
@@ -726,15 +768,16 @@ fills when a part it names in `hostParts` describes those components.
 The file name of a `.zip` deliverable gets the archive flags BSI TR-03183-2 asks for; an image has no file name, so
 leave `artifactFileName` unset there.
 
-Known gaps: the top-level component of the product carries no license and no hash; the same library listed under
-different `bom-ref`s by different tools appears twice, because components are matched by `bom-ref` alone, except an
-identified component that gives way to another version as described above; a part from another tool never has its
-identified components filled, since only `generateSbom` writes the property the merge recognises them by; a merged
-product named in `hostParts` of a larger merge counts as describing everything it lists, the libraries its extensions
-bundle included, because the product SBOM does not record which part described what; a directory or an unreadable file
-in `sboms` fails the task, so pass the files, for example those of a `fileTree`; and a patent assertion (CycloneDX 1.7)
-on a component is copied as it is, although the patents it references live in `definitions` and an asserter it names by
-`bom-ref` can live in the metadata, neither of which the merge carries.
+Known gaps: the top-level component of the product carries no hash, and a license only when `productLicenseName` is set;
+a part carries a license only when its own SBOM, or another part that lists its component, gives it one, see above; the
+same library listed under different `bom-ref`s by different tools appears twice, because components are matched by
+`bom-ref` alone, except an identified component that gives way to another version as described above; a part from
+another tool never has its identified components filled, since only `generateSbom` writes the property the merge
+recognises them by; a merged product named in `hostParts` of a larger merge counts as describing everything it lists,
+the libraries its extensions bundle included, because the product SBOM does not record which part described what; a
+directory or an unreadable file in `sboms` fails the task, so pass the files, for example those of a `fileTree`; and a
+patent assertion (CycloneDX 1.7) on a component is copied as it is, although the patents it references live in
+`definitions` and an asserter it names by `bom-ref` can live in the metadata, neither of which the merge carries.
 
 ### Custom License Tasks
 

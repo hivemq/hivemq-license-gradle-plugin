@@ -33,7 +33,8 @@ class GenerateSbomTaskTest {
         .withPluginClasspath()
         .withArguments("sbomFromFile")
 
-    private fun setup() {
+    /** The task reading `bom.json`, with [extra] in its configuration. */
+    private fun setup(extra: String = "") {
         projectDir.resolve("settings.gradle.kts").writeText("""rootProject.name = "task-project"""")
         projectDir.resolve("bom.json").writeText(
             """
@@ -76,6 +77,7 @@ class GenerateSbomTaskTest {
                 allowedArtifacts.set(emptySet())
                 overriddenLicenses.set(mapOf("org.example:lib" to "MIT"))
                 outputFile.set(layout.buildDirectory.file("sbom/app.cdx.json"))
+                $extra
             }
             """.trimIndent()
         )
@@ -119,6 +121,10 @@ class GenerateSbomTaskTest {
             projectDir.resolve("bom.json").readText().replace(""""components": [""", """"components": [ $dual""")
         )
     }
+
+    /** The license objects of the top-level component of the SBOM the task wrote. */
+    private fun ownLicenses() = ObjectMapper().readTree(projectDir.resolve("build/sbom/app.cdx.json"))
+        .get("metadata").get("component").get("licenses").map { it["license"] }
 
     // --- Output ---
 
@@ -302,8 +308,9 @@ class GenerateSbomTaskTest {
             .contains("Cannot write an SBOM from '")
             .contains(
                 "bom.json': The BOM refers to an object the SBOM replaces or removes, such as a declared license " +
-                    "entry of a component concluded as one expression, or a concluded license the BOM already " +
-                    "carries: /annotations/0/subjects/0 (lic-1)"
+                    "entry of a component concluded as one expression, a concluded license the BOM already " +
+                    "carries, or a license of the top-level component, which licenseName replaces: " +
+                    "/annotations/0/subjects/0 (lic-1)"
             )
     }
 
@@ -456,6 +463,23 @@ class GenerateSbomTaskTest {
         assertThat(result.output)
             .contains("Cannot write an SBOM from '")
             .contains("bom.json': The BOM's metadata is not a JSON object")
+    }
+
+    @Test
+    fun `fails naming the task and its license inputs with their hivemqLicense defaults`() {
+        // the other problems of the license settings are the ones OwnLicenseTest covers
+        setup("""licenseName.set("Apache-2.0")""")
+
+        val result = gradleRunner().buildAndFail()
+
+        assertThat(result.task(":sbomFromFile")?.outcome).isEqualTo(TaskOutcome.FAILED)
+        assertThat(result.output).contains(
+            "Task ':sbomFromFile' got only one of licenseName (hivemqLicense.sbomLicenseName) and licenseUrl " +
+                "(hivemqLicense.sbomLicenseUrl): the license is written as its name with the URL of its terms, so " +
+                "set both, or neither; licenseUrl and licenseText take hivemqLicense.sbomLicenseUrl and " +
+                "sbomLicenseText only while licenseName is hivemqLicense.sbomLicenseName"
+        )
+        assertThat(projectDir.resolve("build/sbom/app.cdx.json")).doesNotExist()
     }
 
     @Test
@@ -1172,6 +1196,46 @@ class GenerateSbomTaskTest {
     }
 
     @Test
+    fun `writes the license of hivemqLicense as the declared and the concluded license of the top-level component`() {
+        setup()
+        val text = "HiveMQ Subscription Agreement, unless you have a signed agreement with HiveMQ"
+        projectDir.resolve("build.gradle.kts").appendText(
+            "\n" + """
+            hivemqLicense {
+                sbomLicenseName.set("LicenseRef-HiveMQ-Subscription-Agreement")
+                sbomLicenseUrl.set("https://www.hivemq.com/legal/subscription-agreement")
+                sbomLicenseText.set("$text")
+            }
+            """.trimIndent()
+        )
+
+        gradleRunner().build()
+
+        val licenses = ownLicenses()
+        assertThat(licenses.map { it["acknowledgement"].asText() }).containsExactly("declared", "concluded")
+        // CycloneDX takes no LicenseRef- as id
+        assertThat(licenses.map { it["name"].asText() }).containsOnly("LicenseRef-HiveMQ-Subscription-Agreement")
+        assertThat(licenses.map { it["url"].asText() })
+            .containsOnly("https://www.hivemq.com/legal/subscription-agreement")
+        assertThat(licenses.map { it["text"]["contentType"].asText() to it["text"]["content"].asText() })
+            .containsOnly("text/plain" to text)
+    }
+
+    @Test
+    fun `writes the license of the task as the declared and the concluded license of the top-level component`() {
+        setup("""licenseName.set("apache-2.0"); licenseUrl.set("https://www.apache.org/licenses/LICENSE-2.0")""")
+
+        gradleRunner().build()
+
+        val licenses = ownLicenses()
+        // an SPDX id goes by id, in the letter case of the SPDX license list
+        assertThat(licenses.map { it["id"].asText() to it["acknowledgement"].asText() })
+            .containsExactly("Apache-2.0" to "declared", "Apache-2.0" to "concluded")
+        assertThat(licenses.map { it["url"].asText() }).containsOnly("https://www.apache.org/licenses/LICENSE-2.0")
+        assertThat(licenses).noneMatch { it.has("text") }
+    }
+
+    @Test
     fun `writes the normalized BOM to the output file`() {
         setup()
 
@@ -1248,6 +1312,19 @@ class GenerateSbomTaskTest {
 
         assertThat(result.task(":sbomFromFile")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
         assertThat(projectDir.resolve("build/sbom/app.cdx.json").readText()).contains("renamed-app")
+    }
+
+    @Test
+    fun `reruns when the license changes`() {
+        setup("""licenseName.set("Apache-2.0"); licenseUrl.set("https://www.apache.org/licenses/LICENSE-2.0")""")
+        gradleRunner().build()
+        setup("""licenseName.set("Apache-2.0"); licenseUrl.set("https://www.apache.org/licenses/LICENSE-2.0.txt")""")
+
+        val result = gradleRunner().build()
+
+        assertThat(result.task(":sbomFromFile")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
+        assertThat(ownLicenses().map { it["url"].asText() })
+            .containsOnly("https://www.apache.org/licenses/LICENSE-2.0.txt")
     }
 
     @Test

@@ -26,10 +26,10 @@ import java.math.BigInteger
 
 /**
  * Adds what BSI TR-03183-2 requires and CycloneDX does not write: the SBOM's creator, each component's file, file kind,
- * creator and source URI, the graph's completeness, and our reviewed license next to the declared licenses or, as one
- * expression, in their place (see [ConcludedLicense]). Deterministic; needs CycloneDX [MINIMUM_SPEC_VERSION] or a later
- * 1.x; leaves a value of an unexpected type as it is, except inside a list it rewrites, but fails when the BOM cannot
- * carry a gap the SBOM has to state.
+ * creator and source URI, the graph's completeness, our reviewed license next to the declared licenses or, as one
+ * expression, in their place (see [ConcludedLicense]), and the license of the top-level component (see [OwnLicense]).
+ * Deterministic; needs CycloneDX [MINIMUM_SPEC_VERSION] or a later 1.x; leaves a value of an unexpected type as it is,
+ * except inside a list it rewrites, but fails when the BOM cannot carry a gap the SBOM has to state.
  */
 internal object SbomEnricher {
 
@@ -172,6 +172,8 @@ internal object SbomEnricher {
         val component = metadata.get("component") as? ObjectNode ?: return
         component.set<JsonNode>("manufacturer", manufacturer(details.creatorName, details.creator))
         details.artifactFileName?.let { describeFile(component, it) }
+        // BSI TR-03183-2 wants a license on every component, and only the build knows the one of its own
+        details.license?.writeTo(component)
     }
 
     /** The manufacturer object: the email as a contact, or the URL as a url, the one rule [requireCreator] applies. */

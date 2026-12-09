@@ -89,6 +89,31 @@ interface HivemqLicenseExtension {
     val sbomCreator: Property<String>
 
     /**
+     * The license of the build's own component, written as the declared and the concluded license of the top-level
+     * component of the SBOM `generateSbom` writes, unless a `GenerateSbomTask` sets its own `licenseName`: an SPDX
+     * license id such as `Apache-2.0`, or a `LicenseRef-` for terms of the build's own, such as
+     * `LicenseRef-HiveMQ-Subscription-Agreement`. It needs [sbomLicenseUrl]; a blank name, an SPDX license exception or
+     * a name of another form fails `generateSbom`. No default: without it the plugin writes no license on the top-level
+     * component. A `MergeSbomsTask` does not take it, as a product may be under other terms than the project that
+     * assembles it.
+     */
+    val sbomLicenseName: Property<String>
+
+    /**
+     * Absolute http(s) URL of the terms [sbomLicenseName] names, anything else fails `generateSbom`, as does a URL
+     * without a name; no default. A `GenerateSbomTask` takes it only while its `licenseName` is [sbomLicenseName]: a
+     * task under other terms sets name and URL, and the text if any, itself.
+     */
+    val sbomLicenseUrl: Property<String>
+
+    /**
+     * The text of those terms, or a statement of them, written into both license objects as plain text; a text without
+     * [sbomLicenseName], or a blank one, fails `generateSbom`. No default. A `GenerateSbomTask` takes it only while its
+     * `licenseName` is [sbomLicenseName], like [sbomLicenseUrl].
+     */
+    val sbomLicenseText: Property<String>
+
+    /**
      * File name of the shipped top-level artifact, left out of the SBOM without a value; the default, only with the
      * `java` plugin, is the archive file name of the `jar` task, or of `shadowJar` when the Shadow plugin is applied.
      */

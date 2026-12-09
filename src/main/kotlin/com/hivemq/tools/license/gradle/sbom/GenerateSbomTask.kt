@@ -31,6 +31,15 @@ import org.gradle.api.tasks.TaskAction
 import org.gradle.work.DisableCachingByDefault
 import java.io.File
 
+// the license inputs, as the messages name them: with the hivemqLicense property each takes its default from
+private val licenseInputs = OwnLicense.Inputs(
+    "licenseName (hivemqLicense.sbomLicenseName)",
+    "licenseUrl (hivemqLicense.sbomLicenseUrl)",
+    "licenseText (hivemqLicense.sbomLicenseText)",
+    "; licenseUrl and licenseText take hivemqLicense.sbomLicenseUrl and sbomLicenseText only while licenseName is " +
+        "hivemqLicense.sbomLicenseName",
+)
+
 /**
  * Writes a reproducible CycloneDX SBOM, with the fields [SbomEnricher] adds, from the JSON BOM in [dependencyLicense];
  * see [SbomNormalizer]. Fails like `checkApprovedLicenses` on a license problem, writing no SBOM; leaves out the
@@ -71,6 +80,36 @@ abstract class GenerateSbomTask : LicenseResolvingTask() {
     @get:Optional
     abstract val artifactFileName: Property<String>
 
+    /**
+     * The license of the top-level component, the build's own: an SPDX license id such as `Apache-2.0`, or a
+     * `LicenseRef-` for terms of the build's own, such as `LicenseRef-HiveMQ-Subscription-Agreement`, written with
+     * [licenseUrl] and [licenseText] as its declared and its concluded license in place of the licenses the BOM gives
+     * it, see [OwnLicense]; `hivemqLicense.sbomLicenseName` by default. Both name and URL or neither; one of the two
+     * alone, a blank name, an SPDX license exception or a name of another form fails the task. Without them the
+     * top-level component keeps the licenses the BOM gives it, if any.
+     */
+    @get:Input
+    @get:Optional
+    abstract val licenseName: Property<String>
+
+    /**
+     * Absolute http(s) URL of the terms [licenseName] names, anything else fails the task. By default
+     * `hivemqLicense.sbomLicenseUrl`, but only while [licenseName] is `hivemqLicense.sbomLicenseName`: a task under
+     * other terms sets name and URL, and the text if any, itself.
+     */
+    @get:Input
+    @get:Optional
+    abstract val licenseUrl: Property<String>
+
+    /**
+     * The text of the terms [licenseName] names, or a statement of them, written into both license objects as plain
+     * text; a text without a name, or a blank one, fails the task. By default `hivemqLicense.sbomLicenseText`, but only
+     * while [licenseName] is `hivemqLicense.sbomLicenseName`, like [licenseUrl].
+     */
+    @get:Input
+    @get:Optional
+    abstract val licenseText: Property<String>
+
     /** `group:name:version` to file name of the resolved components, for the per-component file description. */
     @get:Input
     abstract val componentFileNames: MapProperty<String, String>
@@ -108,6 +147,9 @@ abstract class GenerateSbomTask : LicenseResolvingTask() {
             )
         }
         val instant = SbomTimestamp.parse(path, timestamp.get())
+        val license = OwnLicense.of(
+            licenseName.orNull, licenseUrl.orNull, licenseText.orNull, licenseInputs,
+        ) { problem -> throw GradleException("Task '$path' $problem") }
         val provided = providedModules.get()
         val own = OwnModules(ignoredGroupPrefixes.get(), allowedArtifacts.get())
         val normalized = try {
@@ -146,6 +188,7 @@ abstract class GenerateSbomTask : LicenseResolvingTask() {
                 concludedLicenses = concluded,
                 incompleteReasons = reasons + declaredReasons,
                 identifiedComponents = identifiedRefs,
+                license = license,
             )
             val refsBeforeEnrichment = BomFilter.refsIn(root)
             val enriched = SbomEnricher.enrich(root, details)
@@ -153,7 +196,8 @@ abstract class GenerateSbomTask : LicenseResolvingTask() {
             requireNoDanglingReferences(
                 enriched, refsBeforeEnrichment,
                 "an object the SBOM replaces or removes, such as a declared license entry of a component concluded " +
-                    "as one expression, or a concluded license the BOM already carries",
+                    "as one expression, a concluded license the BOM already carries, or a license of the top-level " +
+                    "component, which licenseName replaces",
             )
             SbomNormalizer.normalize(enriched, instant, vcsUrl.orNull)
         } catch (e: SbomException) {

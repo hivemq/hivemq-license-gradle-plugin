@@ -34,10 +34,13 @@ import org.gradle.work.DisableCachingByDefault
 import java.io.File
 import java.io.IOException
 
+// the product's license inputs, as the messages name them
+private val licenseInputs = OwnLicense.Inputs("productLicenseName", "productLicenseUrl", "productLicenseText")
+
 /**
  * Merges the per-component SBOMs of one deliverable, such as a ZIP or a Docker image, into one flat product SBOM; see
  * [SbomMerger]. A build registers one per deliverable and sets [sboms], [productName] and [productVersion]; the plugin
- * registers none, but applies the `hivemqLicense` conventions to every instance.
+ * registers none, but applies the timestamp and creator conventions of `hivemqLicense` to every instance.
  */
 @DisableCachingByDefault(because = "Rewriting one file is cheaper than a cache round trip")
 abstract class MergeSbomsTask : DefaultTask() {
@@ -65,6 +68,31 @@ abstract class MergeSbomsTask : DefaultTask() {
     @get:Input
     @get:Optional
     abstract val artifactFileName: Property<String>
+
+    /**
+     * The license of the product: an SPDX license id such as `Apache-2.0`, or a `LicenseRef-` for terms of the build's
+     * own, such as `LicenseRef-HiveMQ-Subscription-Agreement`, written with [productLicenseUrl] and
+     * [productLicenseText] on the product's top-level component as its declared and its concluded license, see
+     * [OwnLicense]. No default, not even `hivemqLicense.sbomLicenseName`: a product may be under other terms than the
+     * project that assembles it. Both name and URL or neither; one of the two alone, a blank name, an SPDX license
+     * exception or a name of another form fails the task. Without them the top-level component carries no license.
+     */
+    @get:Input
+    @get:Optional
+    abstract val productLicenseName: Property<String>
+
+    /** Absolute http(s) URL of the terms [productLicenseName] names, anything else fails the task; no default. */
+    @get:Input
+    @get:Optional
+    abstract val productLicenseUrl: Property<String>
+
+    /**
+     * The text of the terms [productLicenseName] names, or a statement of them, written into both license objects as
+     * plain text; no default. A text without a name, or a blank one, fails the task.
+     */
+    @get:Input
+    @get:Optional
+    abstract val productLicenseText: Property<String>
 
     /**
      * Names of the parts that must contribute an SBOM; the product is incomplete, with a warning, when one is
@@ -145,6 +173,9 @@ abstract class MergeSbomsTask : DefaultTask() {
             )
         }
         val instant = SbomTimestamp.parse(path, timestamp.get())
+        val license = OwnLicense.of(
+            productLicenseName.orNull, productLicenseUrl.orNull, productLicenseText.orNull, licenseInputs,
+        ) { problem -> throw GradleException("Task '$path' $problem") }
         // by path, so a message names the same file for the same input whatever order the collection has
         val files = sboms.files.sortedBy { it.path }
         // a zip tree that matches nothing would otherwise ship a product that claims to be complete
@@ -160,6 +191,7 @@ abstract class MergeSbomsTask : DefaultTask() {
             name = productName.get(),
             version = productVersion.get(),
             artifactFileName = artifactFileName.orNull,
+            license = license,
             creatorName = creatorName.get(),
             creator = creator.get(),
             expectedParts = expectedParts.get(),
