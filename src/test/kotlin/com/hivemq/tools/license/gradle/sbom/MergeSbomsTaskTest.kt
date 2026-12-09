@@ -134,6 +134,23 @@ class MergeSbomsTaskTest {
 
     private fun output() = projectDir.resolve("build/sbom/mergeProduct/product.cdx.json")
 
+    private val subscriptionAgreement = "LicenseRef-HiveMQ-Subscription-Agreement"
+
+    private val subscriptionAgreementText =
+        "HiveMQ Subscription Agreement, unless you have a signed agreement with HiveMQ"
+
+    /**
+     * The task's product license inputs set to the Subscription Agreement with [url], by default its own, and to
+     * [text] when given.
+     */
+    private fun productLicense(
+        url: String = "https://www.hivemq.com/legal/subscription-agreement",
+        text: String? = null,
+    ): String {
+        val textSetting = text?.let { """; productLicenseText.set("$it")""" }.orEmpty()
+        return """productLicenseName.set("$subscriptionAgreement"); productLicenseUrl.set("$url")$textSetting"""
+    }
+
     /**
      * The start of a merge failure. Gradle names canonical paths, and the temporary directory may be reached through
      * a symbolic link.
@@ -257,6 +274,20 @@ class MergeSbomsTaskTest {
     }
 
     @Test
+    fun `fails on a product license name without a URL`() {
+        // the other problems of the license inputs are the ones OwnLicenseTest covers
+        setup("""productLicenseName.set("$subscriptionAgreement")""")
+
+        val result = gradleRunner().buildAndFail()
+
+        assertThat(result.task(":mergeProduct")?.outcome).isEqualTo(TaskOutcome.FAILED)
+        assertThat(result.output).contains(
+            "Task ':mergeProduct' got only one of productLicenseName and productLicenseUrl: the license is written " +
+                "as its name with the URL of its terms, so set both, or neither"
+        )
+    }
+
+    @Test
     fun `fails on a timestamp that is not an instant`() {
         setup("""timestamp.set("yesterday")""")
 
@@ -354,6 +385,21 @@ class MergeSbomsTaskTest {
     }
 
     @Test
+    fun `writes no product license from the sbomLicense properties of hivemqLicense`() {
+        // those are the project's own license, and a product may be under other terms
+        setup(
+            extension = """sbomLicenseName.set("Apache-2.0")
+            sbomLicenseUrl.set("https://www.apache.org/licenses/LICENSE-2.0")
+            sbomLicenseText.set("Apache License, Version 2.0")"""
+        )
+
+        val result = gradleRunner().build()
+
+        assertThat(result.task(":mergeProduct")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
+        assertThat(mapper.readTree(output())["metadata"]["component"].has("licenses")).isFalse()
+    }
+
+    @Test
     fun `writes no warning about an identified gap the build declares`() {
         setup("""declaredIdentifiedGapReasons.add("the extensions run on the broker of another image")""")
         projectDir.resolve("parts/alpha.cdx.json").writeText(partSbom("alpha", identifiesSdk = true))
@@ -393,6 +439,21 @@ class MergeSbomsTaskTest {
 
         val lib = mapper.readTree(output())["components"].first { it["name"].asText() == "lib" }
         assertThat(lib["licenses"].map { it["license"]["id"].asText() }).containsExactly("MIT")
+    }
+
+    @Test
+    fun `writes the product license as the declared and the concluded license of the top-level component`() {
+        setup(productLicense(text = subscriptionAgreementText))
+
+        gradleRunner().build()
+
+        val licenses = mapper.readTree(output())["metadata"]["component"]["licenses"].map { it["license"] }
+        assertThat(licenses.map { it["acknowledgement"].asText() }).containsExactly("declared", "concluded")
+        assertThat(licenses.map { it["name"].asText() }).containsOnly(subscriptionAgreement)
+        assertThat(licenses.map { it["url"].asText() })
+            .containsOnly("https://www.hivemq.com/legal/subscription-agreement")
+        assertThat(licenses.map { it["text"]["contentType"].asText() to it["text"]["content"].asText() })
+            .containsOnly("text/plain" to subscriptionAgreementText)
     }
 
     @Test
@@ -467,5 +528,18 @@ class MergeSbomsTaskTest {
 
         assertThat(result.task(":mergeProduct")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
         assertThat(mapper.readTree(output())["components"].map { it["name"].asText() }).contains("gamma")
+    }
+
+    @Test
+    fun `reruns when the product license changes`() {
+        setup(productLicense())
+        gradleRunner().build()
+        setup(productLicense(url = "https://www.hivemq.com/legal/subscription-agreement-2027"))
+
+        val result = gradleRunner().build()
+
+        assertThat(result.task(":mergeProduct")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
+        assertThat(mapper.readTree(output())["metadata"]["component"]["licenses"][0]["license"]["url"].asText())
+            .isEqualTo("https://www.hivemq.com/legal/subscription-agreement-2027")
     }
 }

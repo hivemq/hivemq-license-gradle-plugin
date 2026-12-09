@@ -308,7 +308,8 @@ internal object BomFilter {
         walk(root, "")
     }
 
-    private fun topLevel(root: ObjectNode): ObjectNode? =
+    /** The top-level component of [root], `metadata.component`, or null when the BOM has no such object. */
+    fun topLevel(root: ObjectNode): ObjectNode? =
         (root.get("metadata") as? ObjectNode)?.get("component") as? ObjectNode
 
     // the components nested in a node, at any depth, in document order

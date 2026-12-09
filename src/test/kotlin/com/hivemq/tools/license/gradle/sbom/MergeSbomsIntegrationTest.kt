@@ -252,7 +252,45 @@ class MergeSbomsIntegrationTest {
 
     private fun output() = projectDir.resolve("build/sbom/mergePlatformSbom/platform.cdx.json")
 
+    /** The product's license inputs of the merge task: the Subscription Agreement with its URL and text. */
+    private val subscriptionAgreement = """productLicenseName.set("LicenseRef-HiveMQ-Subscription-Agreement")
+        productLicenseUrl.set("https://www.hivemq.com/legal/subscription-agreement")
+        productLicenseText.set("HiveMQ Subscription Agreement, unless you have a signed agreement with HiveMQ")"""
+
+    /** Gives the top-level component of the part `extension` Apache-2.0 through its `hivemqLicense` block. */
+    private fun licenseExtensionPart() {
+        projectDir.resolve("extension/build.gradle.kts").appendText(
+            """
+
+            hivemqLicense {
+                sbomLicenseName.set("Apache-2.0")
+                sbomLicenseUrl.set("https://www.apache.org/licenses/LICENSE-2.0")
+                sbomLicenseText.set("Apache License, Version 2.0")
+            }
+            """.trimIndent()
+        )
+    }
+
     // --- Merge ---
+
+    @Test
+    fun `keeps the license a part gives its top-level component next to the license of the product`() {
+        setup(subscriptionAgreement)
+        licenseExtensionPart()
+
+        gradleRunner("mergePlatformSbom").build()
+
+        val sbom = mapper.readTree(output())
+        val extension = sbom["components"].first { it["name"].asText() == "extension" }
+            .get("licenses").map { it["license"] }
+        assertThat(extension.map { it["id"].asText() to it["acknowledgement"].asText() })
+            .containsExactly("Apache-2.0" to "declared", "Apache-2.0" to "concluded")
+        assertThat(extension.map { it["text"]["content"].asText() }).containsOnly("Apache License, Version 2.0")
+        // the merge copies nothing onto a part, so one that states no license of its own has none
+        assertThat(sbom["components"].first { it["name"].asText() == "broker" }.has("licenses")).isFalse()
+        assertThat(sbom["metadata"]["component"]["licenses"].map { it["license"]["name"].asText() })
+            .containsOnly("LicenseRef-HiveMQ-Subscription-Agreement")
+    }
 
     @Test
     fun `merges the variants of the parts it builds and the SBOM inside a zip`() {
@@ -358,13 +396,20 @@ class MergeSbomsIntegrationTest {
 
     @Test
     fun `writes a document that is valid for the spec version it declares`() {
-        setup()
+        setup(subscriptionAgreement)
+        licenseExtensionPart()
 
         gradleRunner("mergePlatformSbom").build()
 
         val bytes = output().readBytes()
         val schema = Version.fromVersionString(mapper.readTree(bytes)["specVersion"].asText())
         assertThat(JsonParser().validate(bytes, schema).map { it.message }).isEmpty()
+        // so that the check covers the license objects of the product and of a part, with their texts
+        val sbom = mapper.readTree(bytes)
+        val extension = sbom["components"].first { it["name"].asText() == "extension" }
+        for (licenses in listOf(sbom["metadata"]["component"]["licenses"], extension["licenses"])) {
+            assertThat(licenses.map { it["license"].has("text") }).containsExactly(true, true)
+        }
     }
 
     @Test
