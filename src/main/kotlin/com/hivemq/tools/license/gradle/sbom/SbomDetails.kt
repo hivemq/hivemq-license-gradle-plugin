@@ -26,12 +26,13 @@ internal data class SbomDetails(
     /** File name of the shipped top-level artifact, null when unknown. */
     val artifactFileName: String?,
     /**
-     * File name of every resolved component, by the `group:name:version` that [Coordinates.toString] writes, for
-     * example `org.slf4j:slf4j-api:2.0.16` to `slf4j-api-2.0.16.jar`.
+     * File name of every resolved component, by the `group:name:version` that [Coordinates.toString] writes
+     * (`name:version` for an npm package, which gets no file name), for example `org.slf4j:slf4j-api:2.0.16` to
+     * `slf4j-api-2.0.16.jar`.
      */
     val componentFileNames: Map<String, String>,
     /**
-     * Our reviewed license, keyed like [componentFileNames], of the one version of each module the license tasks
+     * Our reviewed license, keyed like [componentFileNames], of every version of each module the license tasks
      * resolve, and of every version of a module a license decision covers, except an identified component in a version
      * they did not resolve: the elected licenses, the one a license decision names, or one expression in place of the
      * declared licenses, see [ConcludedLicense.forComponents].

@@ -50,7 +50,7 @@ class LicenseResolverChooseLicenseTest {
             }
             """.trimIndent()
         )
-        return LicenseResolver.resolveLicenses(bom, emptySet(), emptySet()).getValue("com.example:lib").licenses
+        return LicenseResolver.resolveLicenses(bom, emptySet(), emptySet()).getValue(Coordinates("com.example", "lib", "1.0.0")).licenses
     }
 
     /** The licenses chosen among [entries], each a way `com.example:lib:1.0.0` may be used; null if none approved. */

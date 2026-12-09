@@ -16,8 +16,12 @@
 package com.hivemq.tools.license.gradle.sbom
 
 import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
+import com.hivemq.tools.license.gradle.ComponentIdentity
+import com.hivemq.tools.license.gradle.Coordinates
+import com.hivemq.tools.license.gradle.DependencyReport
 import com.hivemq.tools.license.gradle.OwnModules
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.entry
@@ -25,6 +29,8 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.Timeout
 
 class BomFilterTest {
+
+    private val mapper = ObjectMapper()
 
     /**
      * A BOM the way the CycloneDX Gradle plugin writes it, reduced to what the filter touches. Two configurations
@@ -147,6 +153,24 @@ class BomFilterTest {
         BomFilter.dropModules(root, setOf("org.example:prov", "org.other:provided"))
 
         assertThat(root).isEqualTo(unchanged)
+    }
+
+    @Test
+    fun `reads a null group like a missing one, and every group like the license resolver binds it`() {
+        val withNull = mapper.readTree("""{ "group": null, "name": "lib", "version": "1.0.0" }""")
+
+        assertThat(BomFilter.identityOf(withNull).key).isEqualTo(Coordinates("", "lib", "1.0.0"))
+        assertThat(BomFilter.coordinatesOf(withNull)).isNull()
+        assertThat(BomFilter.moduleIdOf(withNull)).isEqualTo(":lib")
+        // Jackson binds a number as its text, so only null counts as missing
+        for (group in listOf("null", "7", "\"org.example\"")) {
+            val component = mapper.readTree("""{ "group": $group, "name": "lib", "version": "1.0.0" }""")
+            val bound = mapper.treeToValue(component, DependencyReport.Component::class.java)
+            val ofResolver = ComponentIdentity.of(bound.purl, bound.group, bound.name, bound.version)
+            val identity = BomFilter.identityOf(component)
+            assertThat(listOf(identity.key, identity.coordinates, identity.moduleId)).describedAs(group)
+                .isEqualTo(listOf(ofResolver.key, ofResolver.coordinates, ofResolver.moduleId))
+        }
     }
 
     @Test
@@ -380,7 +404,7 @@ class BomFilterTest {
         (root["dependencies"] as ArrayNode).addObject().put("ref", MID).putArray("dependsOn").add(EXTRA)
         ((root["dependencies"].first { it["ref"].asText() == APP } as ObjectNode)["dependsOn"] as ArrayNode).add(MID)
 
-        BomFilter.dropNested(root, { BomFilter.moduleIdOf(it) == "org.example:lib" })
+        BomFilter.dropNested(root) { BomFilter.moduleIdOf(it) == "org.example:lib" }
 
         assertThat(root.refs()).containsExactly(APP, LIB, PROVIDED_1, PROVIDED_2)
         assertThat(root.dependsOn(APP)).containsExactly(LIB, PROVIDED_2)
@@ -394,7 +418,7 @@ class BomFilterTest {
         (root["dependencies"] as ArrayNode).addObject().put("ref", EXTRA).putArray("dependsOn")
         ((root["dependencies"].first { it["ref"].asText() == APP } as ObjectNode)["dependsOn"] as ArrayNode).add(EXTRA)
 
-        BomFilter.dropNested(root, { BomFilter.moduleIdOf(it) == "org.example:lib" })
+        BomFilter.dropNested(root) { BomFilter.moduleIdOf(it) == "org.example:lib" }
 
         assertThat(root["components"].first { it["bom-ref"].asText() == LIB }.has("components")).isFalse()
         assertThat(root.refs()).containsExactly(APP, LIB, PROVIDED_1, PROVIDED_2)
@@ -879,6 +903,34 @@ class BomFilterTest {
         )
 
         assertThat(identified(root, PROVIDED_WITH_API)).containsExactly(PROVIDED_API, PROVIDED_1)
+    }
+
+    // --- npm packages ---
+
+    @Test
+    fun `coordinatesOf gives an unscoped npm package coordinates without a group`() {
+        val component = mapper.readTree("""{ "name": "tslib", "version": "2.8.1", "purl": "pkg:npm/tslib@2.8.1" }""")
+
+        assertThat(BomFilter.coordinatesOf(component)).isEqualTo(Coordinates("", "tslib", "2.8.1"))
+    }
+
+    @Test
+    fun `mayBePublic is false for an npm package that declares a license`() {
+        val component = mapper.readTree(
+            """{ "group": "@hivemq", "name": "ui-theme", "version": "1.4.6",
+                "purl": "pkg:npm/%40hivemq/ui-theme@1.4.6", "licenses": [ { "license": { "id": "Apache-2.0" } } ] }"""
+        )
+
+        assertThat(BomFilter.mayBePublic(component)).isFalse()
+    }
+
+    @Test
+    fun `moduleIdOf gives the package name of a scoped npm package`() {
+        val component = mapper.readTree(
+            """{ "group": "@dnd-kit", "name": "core", "version": "6.3.1", "purl": "pkg:npm/%40dnd-kit/core@6.3.1" }"""
+        )
+
+        assertThat(BomFilter.moduleIdOf(component)).isEqualTo("@dnd-kit/core")
     }
 
     // --- Output ---

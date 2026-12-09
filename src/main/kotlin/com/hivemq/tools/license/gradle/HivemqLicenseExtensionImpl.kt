@@ -15,6 +15,7 @@
  */
 package com.hivemq.tools.license.gradle
 
+import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.model.ObjectFactory
 import org.gradle.api.provider.ListProperty
@@ -47,6 +48,7 @@ abstract class HivemqLicenseExtensionImpl @Inject constructor(
     override val sbomArtifactFileName: Property<String> = objectFactory.property(String::class.java)
     override val sbomIncompleteReasons: ListProperty<String> = objectFactory.listProperty(String::class.java)
         .convention(emptyList())
+    override val bundledBoms: ConfigurableFileCollection = objectFactory.fileCollection()
 
     override fun decide(module: String, license: String, reason: String) = decide(module, license, reason, null)
 

@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.hivemq.tools.license.gradle.Coordinates
+import com.hivemq.tools.license.gradle.NpmBomFixture
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.cyclonedx.Version
@@ -884,18 +885,15 @@ class SbomEnricherTest {
     }
 
     @Test
-    fun `keys a component without a group like Coordinates does`() {
+    fun `keys the file of a component without a group like Coordinates does`() {
+        // a Gradle module with an empty group, which CycloneDX writes without one
         val components = """{ "type": "library", "name": "local", "version": "1" }"""
-        val coordinates = Coordinates("", "local", "1")
-        val withoutGroup = details.copy(
-            componentFileNames = mapOf(coordinates.toString() to "local-1.jar"),
-            concludedLicenses = mapOf(coordinates.toString() to ConcludedLicense.Elected(listOf("MIT"))),
-        )
+        val withoutGroup =
+            details.copy(componentFileNames = mapOf(Coordinates("", "local", "1").toString() to "local-1.jar"))
 
         val local = enrich(bom(components), withoutGroup).component("local")
 
         assertThat(local.property("bsi:component:filename")).isEqualTo("local-1.jar")
-        assertThat(local["licenses"][0]["license"]["id"].asText()).isEqualTo("MIT")
     }
 
     @Test
@@ -919,6 +917,129 @@ class SbomEnricherTest {
 
         assertThat(other.property("bsi:component:filename")).isEqualTo("other-3.0.so")
         assertThat(other.property("bsi:component:executable")).isNull()
+    }
+
+    // --- Hashes ---
+
+    /** The component of [root] with the bom-ref [ref]. */
+    private fun componentWithRef(root: JsonNode, ref: String): JsonNode =
+        root["components"].single { it["bom-ref"].asText() == ref }
+
+    /**
+     * The npm package `foo` with [references], its external references as JSON objects, and [hashes], a complete JSON
+     * member ending in a comma, or empty.
+     */
+    private fun npmPackage(references: String, hashes: String = ""): String = """
+        {
+          "type": "library", "bom-ref": "pkg:npm/foo@1.0.0", "purl": "pkg:npm/foo@1.0.0",
+          "name": "foo", "version": "1.0.0", $hashes
+          "externalReferences": [ $references ]
+        }
+    """.trimIndent()
+
+    /** A `distribution` reference of the npm package `foo` with [hashes], its hash entries as JSON objects. */
+    private fun distribution(hashes: String): String =
+        """{ "type": "distribution", "url": "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz", "hashes": [ $hashes ] }"""
+
+    @Test
+    fun `copies one hash per algorithm from several distribution references`() {
+        val first = """{ "alg": "SHA-512", "content": "${NpmBomFixture.HASH}" }"""
+        val second = """{ "alg": "SHA-512", "content": "${"cd".repeat(64)}" }"""
+        val sha256 = """{ "alg": "SHA-256", "content": "${"ef".repeat(32)}" }"""
+        val component = npmPackage(distribution(first) + ", " + distribution("$second, $sha256"))
+
+        val enriched = enrich(bom(component))
+
+        val hashes = componentWithRef(enriched, "pkg:npm/foo@1.0.0")["hashes"]
+        assertThat(hashes.map { it["alg"].asText() to it["content"].asText() })
+            .containsExactly("SHA-512" to NpmBomFixture.HASH, "SHA-256" to "ef".repeat(32))
+    }
+
+    @Test
+    fun `copies the tarball hash of an npm package into its hashes`() {
+        val enriched = enrich(NpmBomFixture.json().toByteArray())
+
+        val core = componentWithRef(enriched, NpmBomFixture.CORE)
+        assertThat(core["hashes"].map { it["alg"].asText() to it["content"].asText() })
+            .containsExactly("SHA-512" to NpmBomFixture.HASH)
+        // the distribution reference keeps it too, with the download URL
+        val distribution = core["externalReferences"].first { it["type"].asText() == "distribution" }
+        assertThat(distribution.has("hashes")).isTrue()
+        assertThat(distribution["url"].asText()).isEqualTo("https://registry.npmjs.org/@dnd-kit/core/-/core-6.3.1.tgz")
+    }
+
+    @Test
+    fun `copies the tarball hash once when enriching twice`() {
+        val once = SbomEnricher.enrich(BomJson.read(NpmBomFixture.json().toByteArray()), details)
+        val twice = SbomEnricher.enrich(once.deepCopy(), details)
+
+        assertThat(componentWithRef(twice, NpmBomFixture.CORE)["hashes"]).hasSize(1)
+        assertThat(twice).isEqualTo(once)
+    }
+
+    @Test
+    fun `keeps a hash an npm package already has for the algorithm`() {
+        val existing = """{ "alg": "SHA-512", "content": "${"cd".repeat(64)}" }"""
+        val component = npmPackage(distribution("""{ "alg": "SHA-512", "content": "${NpmBomFixture.HASH}" }"""),
+            hashes = """"hashes": [ $existing ],""")
+
+        val enriched = enrich(bom(component))
+
+        val hashes = componentWithRef(enriched, "pkg:npm/foo@1.0.0")["hashes"]
+        assertThat(hashes.map { it["alg"].asText() to it["content"].asText() })
+            .containsExactly("SHA-512" to "cd".repeat(64))
+    }
+
+    @Test
+    fun `leaves the hashes of a component that is no npm package alone`() {
+        val lib = """
+            {
+              "type": "library", "bom-ref": "pkg:maven/org.example/lib@1.0", "purl": "pkg:maven/org.example/lib@1.0",
+              "group": "org.example", "name": "lib", "version": "1.0",
+              "externalReferences": [
+                { "type": "distribution", "url": "https://example.com/lib-1.0.jar",
+                  "hashes": [ { "alg": "SHA-512", "content": "${NpmBomFixture.HASH}" } ] }
+              ]
+            }
+        """.trimIndent()
+
+        val enriched = enrich(bom(lib))
+
+        assertThat(componentWithRef(enriched, "pkg:maven/org.example/lib@1.0").has("hashes")).isFalse()
+    }
+
+    @Test
+    fun `leaves the hashes of an npm package alone when they are not an array`() {
+        val component = npmPackage(distribution("""{ "alg": "SHA-512", "content": "${NpmBomFixture.HASH}" }"""),
+            hashes = """"hashes": "not an array",""")
+
+        val enriched = enrich(bom(component))
+
+        val hashes = componentWithRef(enriched, "pkg:npm/foo@1.0.0")["hashes"]
+        assertThat(hashes.isTextual).isTrue()
+        assertThat(hashes.asText()).isEqualTo("not an array")
+    }
+
+    @Test
+    fun `skips distribution hashes that are incomplete or missing`() {
+        val component = npmPackage(
+            """{ "type": "distribution", "url": "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz" }, """ +
+                distribution("""{ "content": "${NpmBomFixture.HASH}" }, { "alg": "SHA-512" }""")
+        )
+
+        val enriched = enrich(bom(component))
+
+        assertThat(componentWithRef(enriched, "pkg:npm/foo@1.0.0").has("hashes")).isFalse()
+    }
+
+    @Test
+    fun `skips the hashes of a reference other than distribution`() {
+        val vcs = """{ "type": "vcs", "url": "https://github.com/example/foo.git", """ +
+            """"hashes": [ { "alg": "SHA-512", "content": "${NpmBomFixture.HASH}" } ] }"""
+
+        val enriched = enrich(bom(npmPackage(vcs)))
+
+        assertThat(componentWithRef(enriched, "pkg:npm/foo@1.0.0").has("hashes")).isFalse()
     }
 
     // --- Licenses ---
@@ -976,6 +1097,44 @@ class SbomEnricherTest {
             .map { it["license"]["id"].asText() to it["license"]["acknowledgement"].asText() }
         assertThat(licenses("1.0")).containsExactly("Apache-2.0" to "declared")
         assertThat(licenses("2.0")).containsExactly("Apache-2.0" to "declared", "MIT" to "concluded")
+    }
+
+    @Test
+    fun `concludes no license for a component without a group that is no npm package`() {
+        // the license tasks do not read it, so an npm package's conclusion under the same name is not its own
+        val components = """
+            {
+              "type": "library", "bom-ref": "pkg:generic/foo@1.0.0", "purl": "pkg:generic/foo@1.0.0",
+              "name": "foo", "version": "1.0.0", "licenses": [ { "license": { "id": "GPL-3.0-only" } } ]
+            }
+        """.trimIndent()
+        val npmConclusion =
+            details.copy(concludedLicenses = mapOf("foo:1.0.0" to ConcludedLicense.Elected(listOf("MIT"))))
+
+        val foo = enrich(bom(components), npmConclusion).component("foo")
+
+        assertThat(foo["licenses"].map { it["license"]["id"].asText() to it["license"]["acknowledgement"].asText() })
+            .containsExactly("GPL-3.0-only" to "declared")
+    }
+
+    @Test
+    fun `concludes the license of an npm package by its package name`() {
+        val npm = """
+            {
+              "type": "library", "bom-ref": "pkg:npm/%40dnd-kit/core@6.3.1", "purl": "pkg:npm/%40dnd-kit/core@6.3.1",
+              "group": "@dnd-kit", "name": "core", "version": "6.3.1",
+              "licenses": [ { "license": { "id": "MIT" } } ]
+            }
+        """.trimIndent()
+
+        val enriched = enrich(
+            bom(npm),
+            details.copy(concludedLicenses = mapOf("@dnd-kit/core:6.3.1" to ConcludedLicense.Elected(listOf("MIT")))),
+        )
+
+        val concluded = enriched["components"][0]["licenses"]
+            .filter { it.path("license").path("acknowledgement").asText() == "concluded" }
+        assertThat(concluded.map { it.path("license").path("id").asText() }).containsExactly("MIT")
     }
 
     @Test
@@ -1251,6 +1410,19 @@ class SbomEnricherTest {
 
     // --- References ---
 
+    /** A component `org.example:lib` 1.0 with [purl] whose only reference is the vcs reference [url]. */
+    private fun componentWithVcs(purl: String, url: String) = """
+        {
+          "type": "library", "bom-ref": "$purl", "purl": "$purl",
+          "group": "org.example", "name": "lib", "version": "1.0",
+          "externalReferences": [ { "type": "vcs", "url": "$url" } ]
+        }
+    """.trimIndent()
+
+    /** The component creator the enricher writes for [componentWithVcs] with [purl] and [url]. */
+    private fun creatorFromVcs(purl: String, url: String): List<String> =
+        enrich(bom(componentWithVcs(purl, url))).component("lib")["manufacturer"]["url"].map { it.asText() }
+
     @Test
     fun `copies the vcs reference as the source distribution`() {
         val lib = enrich().component("lib")
@@ -1284,6 +1456,20 @@ class SbomEnricherTest {
     }
 
     @Test
+    fun `keeps git+ in the component creator of a component that is no npm package`() {
+        val creator = creatorFromVcs("pkg:maven/org.example/lib@1.0", "git+https://github.com/example/lib.git")
+
+        assertThat(creator).containsExactly("git+https://github.com/example/lib.git")
+    }
+
+    @Test
+    fun `keeps the component creator of an npm package whose vcs reference is no web address`() {
+        for (url in listOf("git://github.com/example/lib.git", "git+ssh://git@github.com/example/lib.git")) {
+            assertThat(creatorFromVcs("pkg:npm/lib@1.0", url)).describedAs(url).containsExactly(url)
+        }
+    }
+
+    @Test
     fun `takes the component creator from the vcs reference without a website`() {
         val dual = enrich().component("dual")
 
@@ -1295,6 +1481,35 @@ class SbomEnricherTest {
         val lib = enrich().component("lib")
 
         assertThat(lib["manufacturer"]["url"].map { it.asText() }).containsExactly("https://example.org/lib")
+    }
+
+    @Test
+    fun `takes the component creator of an npm package from its vcs reference without git+`() {
+        for (scheme in listOf("https", "http")) {
+            val vcs = "git+$scheme://github.com/example/lib.git"
+            val lib = enrich(bom(componentWithVcs("pkg:npm/lib@1.0", vcs))).component("lib")
+
+            assertThat(lib["manufacturer"]["url"].map { it.asText() }).describedAs(vcs)
+                .containsExactly("$scheme://github.com/example/lib.git")
+            // the references keep the locator pnpm wrote
+            assertThat(lib["externalReferences"].map { it["type"].asText() to it["url"].asText() }).describedAs(vcs)
+                .containsExactly("vcs" to vcs, "source-distribution" to vcs)
+        }
+    }
+
+    @Test
+    fun `takes the component creator of an npm package from its website reference as written`() {
+        val component = """
+            {
+              "type": "library", "bom-ref": "pkg:npm/lib@1.0", "purl": "pkg:npm/lib@1.0",
+              "name": "lib", "version": "1.0",
+              "externalReferences": [ { "type": "website", "url": "git+https://example.org/lib" } ]
+            }
+        """.trimIndent()
+
+        val lib = enrich(bom(component)).component("lib")
+
+        assertThat(lib["manufacturer"]["url"].map { it.asText() }).containsExactly("git+https://example.org/lib")
     }
 
     // --- Output ---
@@ -1438,6 +1653,7 @@ class SbomEnricherTest {
             "identified components" to
                 (bom() to details.copy(identifiedComponents = setOf("pkg:maven/org.example/lib@1.0"))),
             "license that is not an SPDX id" to (bom() to publicDomain),
+            "npm packages" to (NpmBomFixture.json().toByteArray() to details),
             "concluded expression" to (bom(CHOICE_COMPONENT) to choiceDetails),
             "concluded expression over a declared expression" to
                 (bom(EXPRESSION_COMPONENT) to concludingExpression(EXPRESSION_CANONICAL)),

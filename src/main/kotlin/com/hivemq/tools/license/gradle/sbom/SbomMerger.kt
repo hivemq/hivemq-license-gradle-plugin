@@ -19,6 +19,7 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
+import com.hivemq.tools.license.gradle.ComponentIdentity
 import java.math.BigInteger
 import java.util.TreeMap
 import java.util.TreeSet
@@ -46,9 +47,10 @@ internal data class ProductDetails(
      */
     val hostParts: Set<String> = emptySet(),
     /**
-     * Module id (`group:name`) to the conclusion the product states for a component whose parts conclude differently,
-     * for every version of the module: the text of the expression one part concludes, or the ids of the license objects
-     * it concludes, separated by commas in any order, so a license name that holds a comma cannot be given.
+     * Module id (`group:name`, or the package name of an npm package) to the conclusion the product states for a
+     * component whose parts conclude differently, for every version of the module: the text of the expression one part
+     * concludes, or the ids of the license objects it concludes, separated by commas in any order, so a license name
+     * that holds a comma cannot be given.
      */
     val licenseConflicts: Map<String, String> = emptyMap(),
     /**
@@ -733,11 +735,13 @@ internal object SbomMerger {
     /** A license URL as the messages write it. */
     private fun describeUrl(url: String?) = if (url == null) "no URL" else "the URL $url"
 
-    /** The module id of [owned], `group:name` as the license options write it, or the name alone without a group. */
+    /**
+     * The module id of [owned] as the license options write it, from the key of its [ComponentIdentity]: an npm
+     * package's name, else `group:name`, or the name alone without a group.
+     */
     private fun moduleId(owned: Owned): String {
-        val name = owned.identity["name"]?.value.orEmpty()
-        val group = owned.identity["group"]?.value
-        return if (group.isNullOrEmpty()) name else "$group:$name"
+        val identity = owned.identity.mapValues { it.value.value }
+        return ComponentIdentity.of(identity["purl"], identity["group"], identity["name"], null).key.moduleId
     }
 
     /**

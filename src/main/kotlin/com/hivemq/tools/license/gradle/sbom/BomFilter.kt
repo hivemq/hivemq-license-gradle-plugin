@@ -18,8 +18,10 @@ package com.hivemq.tools.license.gradle.sbom
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
+import com.hivemq.tools.license.gradle.ComponentIdentity
 import com.hivemq.tools.license.gradle.Coordinates
 import com.hivemq.tools.license.gradle.LicenseResolver
+import com.hivemq.tools.license.gradle.NpmPackages
 import com.hivemq.tools.license.gradle.OwnModules
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -38,16 +40,29 @@ internal object BomFilter {
      */
     fun components(root: ObjectNode): List<ObjectNode> = nested(root) + (topLevel(root)?.let(::nested).orEmpty())
 
-    /** `group:name` of a BOM [component]; a missing group or name counts as empty. */
-    fun moduleIdOf(component: JsonNode): String =
-        "${component.get("group")?.asText().orEmpty()}:${component.get("name")?.asText().orEmpty()}"
+    /**
+     * The [ComponentIdentity] of a BOM [component], from its purl, group, name and version; a JSON `null` group counts
+     * as missing, as the license resolver binds it, rather than as the text "null".
+     */
+    fun identityOf(component: JsonNode): ComponentIdentity = ComponentIdentity.of(
+        component.get("purl")?.asText(), component.get("group")?.takeUnless { it.isNull }?.asText(),
+        component.get("name")?.asText(), component.get("version")?.asText(),
+    )
 
-    /** The coordinates of a BOM [component], or null for one without a group, which no license task classifies. */
-    fun coordinatesOf(component: JsonNode): Coordinates? {
-        val group = component.get("group")?.asText() ?: return null
-        val name = component.get("name")?.asText().orEmpty()
-        return Coordinates(group, name, component.get("version")?.asText().orEmpty())
-    }
+    /**
+     * The module id of a BOM [component], [ComponentIdentity.moduleId]: the package name of an npm package, else
+     * `group:name`, `:name` without a group.
+     */
+    fun moduleIdOf(component: JsonNode): String = identityOf(component).moduleId
+
+    /**
+     * The coordinates the license tasks read a BOM [component] under, [ComponentIdentity.coordinates]: an npm package
+     * by its package name, without a group; any other component by its group, or null without one.
+     */
+    fun coordinatesOf(component: JsonNode): Coordinates? = identityOf(component).coordinates
+
+    /** Whether a BOM [component] is an npm package, by its `pkg:npm` purl. */
+    fun isNpm(component: JsonNode): Boolean = NpmPackages.nameOf(component.get("purl")?.asText()) != null
 
     /** Whether a BOM [component] is a project of this build or of an included one, by its purl or its bom-ref. */
     fun isProject(component: JsonNode): Boolean =
@@ -119,16 +134,26 @@ internal object BomFilter {
         ?.firstOrNull { it.get("name")?.asText() == LicenseResolver.METADATA_UNRESOLVED_PROPERTY }
         ?.get("value")?.asText()
 
-    /** Whether a BOM [component] may be a public module: it declares a license, or its metadata is incomplete. */
-    fun mayBePublic(component: JsonNode): Boolean = declaresLicense(component) || unresolvedMetadata(component) != null
+    /**
+     * Whether a BOM [component] may be a public module: it declares a license, or its metadata is incomplete. Never an
+     * npm package ([npm], read from its purl unless the caller has done so), as internal frontend packages declare
+     * licenses too, so an own package is internal unless listed.
+     */
+    fun mayBePublic(component: JsonNode, npm: Boolean = isNpm(component)): Boolean =
+        !npm && (declaresLicense(component) || unresolvedMetadata(component) != null)
 
-    /** `group:name` of every component of [root] that [own] classifies as [kind], nested ones included. */
-    fun modulesOfKind(root: ObjectNode, own: OwnModules, kind: OwnModules.Kind): Set<String> = components(root)
-        .filter { component ->
-            val coordinates = coordinatesOf(component) ?: return@filter false
-            own.classify(coordinates, isProject(component), mayBePublic(component)) == kind
+    /**
+     * The module id ([moduleIdOf]: `group:name`, or the package name of an npm package) of every component of [root]
+     * that [own] classifies as [kind], nested ones included.
+     */
+    fun modulesOfKind(root: ObjectNode, own: OwnModules, kind: OwnModules.Kind): Set<String> =
+        components(root).mapNotNullTo(sortedSetOf()) { component ->
+            val identity = identityOf(component)
+            val coordinates = identity.coordinates ?: return@mapNotNullTo null
+            identity.moduleId.takeIf {
+                own.classify(coordinates, isProject(component), mayBePublic(component, identity.isNpm)) == kind
+            }
         }
-        .mapTo(sortedSetOf(), ::moduleIdOf)
 
     /**
      * Leaves in [root] what ships with the artifact: the internal modules of [own] go, the components nested in them
@@ -142,9 +167,12 @@ internal object BomFilter {
         provided: Set<String>,
         keepProvided: (root: ObjectNode, isProvided: (ObjectNode) -> Boolean) -> (ObjectNode) -> Boolean,
     ): Set<ObjectNode> {
+        // asked for every component on each walk of the filter, so each component's purl is read once
+        val moduleIds = IdentityHashMap<ObjectNode, String>()
+        val moduleId = { component: ObjectNode -> moduleIds.getOrPut(component) { moduleIdOf(component) } }
         // what is nested in a provided component is provided too, also once a hidden parent lets it move up
-        val providedInside = nestedIn(root) { moduleIdOf(it) in provided }
-        val isProvided = { component: ObjectNode -> moduleIdOf(component) in provided || component in providedInside }
+        val providedInside = nestedIn(root) { moduleId(it) in provided }
+        val isProvided = { component: ObjectNode -> moduleId(component) in provided || component in providedInside }
         dropModules(root, modulesOfKind(root, own, OwnModules.Kind.INTERNAL)) { true }
         val keep = keepProvided(root, isProvided)
         dropComponents(root, { isProvided(it) && !keep(it) }, keep)
@@ -198,7 +226,7 @@ internal object BomFilter {
         dropReferences(root, dropped)
     }
 
-    /** [dropComponents] for every version of [modules], by `group:name`. */
+    /** [dropComponents] for every version of [modules], by module id ([moduleIdOf]). */
     fun dropModules(root: ObjectNode, modules: Set<String>, keep: (ObjectNode) -> Boolean = { false }) {
         if (modules.isEmpty()) return
         dropComponents(root, { moduleIdOf(it) in modules }, keep)

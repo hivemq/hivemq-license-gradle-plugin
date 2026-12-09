@@ -162,8 +162,8 @@ class PnpmFrontendLicensesIntegrationTest {
             }
 
             hivemqLicense {
-                // both name what the backend's BOM lists, which a frontend report does not
-                decide("com.example:backend-lib", "LicenseRef-example", "reviewed for the backend")
+                // for what the jar bundles: a package name, so an inherited decision would fail this report as unused
+                decide("bundled-pkg", "LicenseRef-example", "reviewed for a frontend the jar bundles")
                 overriddenLicenses.put("react", "Apache-2.0")
             }
             tasks.register("updateFrontendLicenses", UpdateThirdPartyLicensesTask::class.java) {
@@ -263,5 +263,80 @@ class PnpmFrontendLicensesIntegrationTest {
         assertThat(result.task(":updateFrontendLicenses")?.outcome).isEqualTo(TaskOutcome.SUCCESS)
         val text = projectDir.resolve("build/tmp/third-party-licenses/frontend-licenses").readText()
         assertThat(text).contains("@hivemq/ui-library")
+    }
+
+    @Test
+    fun `manually registered task reports every version of a package`() {
+        projectDir.resolve("settings.gradle.kts").writeText("""rootProject.name = "frontend-project"""")
+        projectDir.resolve("frontend-licenses.json").writeText(
+            """
+            {
+              "MIT": [
+                { "name": "react-is", "versions": ["16.13.1", "18.3.1"], "license": "MIT" }
+              ]
+            }
+            """.trimIndent()
+        )
+        projectDir.resolve("build.gradle.kts").writeText(
+            """
+            import com.hivemq.tools.license.gradle.UpdateThirdPartyLicensesTask
+
+            plugins {
+                java
+                id("com.hivemq.tools.license")
+            }
+
+            tasks.register("updateFrontendLicenses", UpdateThirdPartyLicensesTask::class.java) {
+                projectName.set("Frontend")
+                outputFileNamePrefix.set("frontend-")
+                dependencyLicense.set(layout.projectDirectory.file("frontend-licenses.json"))
+                outputDirectory.set(layout.buildDirectory.dir("tmp/third-party-licenses"))
+            }
+            """.trimIndent()
+        )
+
+        gradleRunner().build()
+
+        val lines = projectDir.resolve("build/tmp/third-party-licenses/frontend-licenses").readLines()
+            .filter { "react-is" in it }
+        assertThat(lines).hasSize(2)
+        assertThat(lines[0]).contains("| 16.13.1")
+        assertThat(lines[1]).contains("| 18.3.1")
+    }
+
+    @Test
+    fun `manually registered task tells that pnpm's license list is superseded`() {
+        projectDir.resolve("settings.gradle.kts").writeText("""rootProject.name = "frontend-project"""")
+        projectDir.resolve("frontend-licenses.json").writeText(
+            """
+            {
+              "MIT": [
+                { "name": "react", "versions": ["18.2.0"], "license": "MIT" }
+              ]
+            }
+            """.trimIndent()
+        )
+        projectDir.resolve("build.gradle.kts").writeText(
+            """
+            import com.hivemq.tools.license.gradle.UpdateThirdPartyLicensesTask
+
+            plugins {
+                java
+                id("com.hivemq.tools.license")
+            }
+
+            tasks.register("updateFrontendLicenses", UpdateThirdPartyLicensesTask::class.java) {
+                projectName.set("Frontend")
+                outputFileNamePrefix.set("frontend-")
+                dependencyLicense.set(layout.projectDirectory.file("frontend-licenses.json"))
+                outputDirectory.set(layout.buildDirectory.dir("tmp/third-party-licenses"))
+            }
+            """.trimIndent()
+        )
+
+        val result = gradleRunner().build()
+
+        val notices = result.output.lines().filter { "Task ':updateFrontendLicenses' reads pnpm's license list" in it }
+        assertThat(notices).hasSize(1)
     }
 }
