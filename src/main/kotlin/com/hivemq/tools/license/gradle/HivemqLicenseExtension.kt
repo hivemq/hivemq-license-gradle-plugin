@@ -15,6 +15,7 @@
  */
 package com.hivemq.tools.license.gradle
 
+import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.MapProperty
@@ -26,10 +27,11 @@ interface HivemqLicenseExtension {
     val projectName: Property<String>
     val thirdPartyLicenseDirectory: DirectoryProperty
     /**
-     * Group prefixes of the build's own modules, `com.hivemq` by default; a package without a group, from a pnpm
-     * report, is matched by its name, `@hivemq/` for example. A module under them is listed when [allowedArtifacts]
-     * matches it and left out otherwise, its dependencies attached to the dependant; one that may be public (declares
-     * a license, or has incomplete Maven metadata) fails the build unless listed; pnpm packages and projects never do.
+     * Group prefixes of the build's own modules, `com.hivemq` by default; an npm package, from a pnpm report or a BOM
+     * with `pkg:npm` purls, is matched by its package name, `@hivemq/` for example. A module under them is listed when
+     * [allowedArtifacts] matches it and left out otherwise, its dependencies attached to the dependant; one that may be
+     * public (declares a license, or has incomplete Maven metadata) fails the build unless listed; npm packages and
+     * projects never do.
      */
     val ignoredGroupPrefixes: SetProperty<String>
 
@@ -43,14 +45,19 @@ interface HivemqLicenseExtension {
     val overriddenLicenses: MapProperty<String, String>
 
     /**
-     * The license each module is used under by the build's decision, by module id `group:name`, for every version of
-     * the module; empty by default, filled by [decide]. A decided module passes `checkApprovedLicenses`, the reports
-     * list the decided license and `generateSbom` writes it as the concluded one (except for an identified component in
-     * a version the reports do not list), whatever the approved list, the built-in licenses and expressions or the
-     * module's declared licenses would give. The license is an SPDX id on the SPDX license list that the module
-     * declares as one way to use it, compared in canonical form, or a `LicenseRef-` for terms of our own; anything
-     * else, a blank reason, a URL that is not an absolute http(s) one, an [overriddenLicenses] entry for the same
-     * module and a decision for a module whose license is not checked fail those tasks.
+     * The license each module is used under by the build's decision, by module id, `group:name` or the package name of
+     * an npm package, for every version of the module; empty by default, filled by [decide]. A decided module passes
+     * `checkApprovedLicenses`, the reports list the decided license and `generateSbom` writes it as the concluded one
+     * (except for an identified component in a version the reports do not list), whatever the approved list, the
+     * built-in licenses and expressions or the module's declared licenses would give. The license is an SPDX id on the
+     * SPDX license list that the module declares as one way to use it, compared in canonical form, or a `LicenseRef-`
+     * for terms of our own; anything else, a blank reason, a URL that is not an absolute http(s) one, an
+     * [overriddenLicenses] entry for the same module and a decision for a module whose license is not checked fail
+     * those tasks; `checkApprovedLicenses` reports every decision that matches nothing, the other tasks only one whose
+     * form their input holds, an npm package for a package name and any other component for `group:name`, as
+     * `updateThirdPartyLicenses` does not read [bundledBoms], and one on a package name also when [bundledBoms] names
+     * nothing, so that a mistyped Java module id fails them. A `GenerateSbomTask` that sets `componentName`, a frontend
+     * shipped as a folder, takes neither these decisions nor [overriddenLicenses]: the folder's go on its own tasks.
      */
     val licenseDecisions: MapProperty<String, LicenseDecision>
 
@@ -58,8 +65,9 @@ interface HivemqLicenseExtension {
     fun decide(module: String, license: String, reason: String)
 
     /**
-     * Decides that the module [module], `group:name`, is used under [license] for [reason], with [url] as where its
-     * terms are; adds the decision to [licenseDecisions], replacing an earlier one for the same module.
+     * Decides that the module [module], `group:name` or the package name of an npm package, is used under [license]
+     * for [reason], with [url] as where its terms are; adds the decision to [licenseDecisions], replacing an earlier
+     * one for the same module.
      */
     fun decide(module: String, license: String, reason: String, url: String?)
 
@@ -91,14 +99,24 @@ interface HivemqLicenseExtension {
     /**
      * File name of the shipped top-level artifact, left out of the SBOM without a value; the default, only with the
      * `java` plugin, is the archive file name of the `jar` task, or of `shadowJar` when the Shadow plugin is applied.
+     * A `GenerateSbomTask` that sets `componentName`, a frontend shipped as a folder, does not take it.
      */
     val sbomArtifactFileName: Property<String>
 
     /**
-     * Gaps in the SBOM's dependency graph that the plugin cannot detect, such as a frontend that a separate build
-     * produces and the jar bundles; any reason makes every `GenerateSbomTask` that keeps its default
+     * Gaps in the SBOM's dependency graph that the plugin cannot detect, such as content that a separate build
+     * produces, the jar bundles and no BOM describes; any reason makes every `GenerateSbomTask` that keeps its default
      * `declaredIncompleteReasons` declare the graph `incomplete` and tell the reasons in place of a warning, a blank
-     * one fails it. Empty by default.
+     * one fails it; one that sets `componentName`, a frontend shipped as a folder, does not take them. Empty by
+     * default.
      */
     val sbomIncompleteReasons: ListProperty<String>
+
+    /**
+     * CycloneDX BOMs of content the jar bundles that Gradle does not resolve, such as a frontend that
+     * `pnpm sbom --sbom-format cyclonedx --sbom-spec-version 1.6 --prod` describes: `checkApprovedLicenses` checks
+     * their packages and every SBOM task lists them as dependencies of the jar, except one that sets `componentName`, a
+     * frontend shipped as a folder, which gets none. Empty by default.
+     */
+    val bundledBoms: ConfigurableFileCollection
 }

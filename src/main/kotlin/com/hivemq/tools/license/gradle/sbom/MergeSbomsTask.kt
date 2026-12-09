@@ -108,12 +108,13 @@ abstract class MergeSbomsTask : DefaultTask() {
     abstract val creator: Property<String>
 
     /**
-     * Module id (`group:name`) to the conclusion the product SBOM states for it, in every version, where parts conclude
-     * different licenses for one component, such as a prebuilt part that cannot be rebuilt without a release. The value
-     * is the text of the expression one part concludes, such as `EPL-2.0 OR MIT`, or the ids of the license objects it
-     * concludes, separated by commas in any order, such as `Apache-2.0, MIT`, so a license name that holds a comma
-     * cannot be given; an expression matches only an expression, ids only license objects. The task fails when no
-     * part's conclusion matches the value, and on an entry for a module whose parts do not conclude different licenses.
+     * Module id (`group:name`, or the package name of an npm package) to the conclusion the product SBOM states for
+     * it, in every version, where parts conclude different licenses for one component, such as a prebuilt part that
+     * cannot be rebuilt without a release. The value is the text of the expression one part concludes, such as
+     * `EPL-2.0 OR MIT`, or the ids of the license objects it concludes, separated by commas in any order, such as
+     * `Apache-2.0, MIT`, so a license name that holds a comma cannot be given; an expression matches only an
+     * expression, ids only license objects. The task fails when no part's conclusion matches the value, and on an
+     * entry for a module whose parts do not conclude different licenses.
      */
     @get:Input
     abstract val licenseConflicts: MapProperty<String, String>

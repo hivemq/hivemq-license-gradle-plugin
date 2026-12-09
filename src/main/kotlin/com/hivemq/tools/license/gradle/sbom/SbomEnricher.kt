@@ -19,17 +19,16 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
-import com.hivemq.tools.license.gradle.Coordinates
 import com.hivemq.tools.license.gradle.OwnModules
 import com.hivemq.tools.license.gradle.isWebUrl
 import java.math.BigInteger
 
 /**
  * Adds what BSI TR-03183-2 requires and CycloneDX does not write: the SBOM's creator, each component's file, file kind,
- * creator and source URI, the graph's completeness, and our reviewed license next to the declared licenses or, as one
- * expression, in their place (see [ConcludedLicense]). Deterministic; needs CycloneDX [MINIMUM_SPEC_VERSION] or a later
- * 1.x; leaves a value of an unexpected type as it is, except inside a list it rewrites, but fails when the BOM cannot
- * carry a gap the SBOM has to state.
+ * creator and source URI, an npm package's tarball hash, the graph's completeness, and our reviewed license next to
+ * the declared licenses or, as one expression, in their place (see [ConcludedLicense]). Deterministic; needs CycloneDX
+ * [MINIMUM_SPEC_VERSION] or a later 1.x; leaves a value of an unexpected type as it is, except inside a list it
+ * rewrites, but fails when the BOM cannot carry a gap the SBOM has to state.
  */
 internal object SbomEnricher {
 
@@ -86,16 +85,19 @@ internal object SbomEnricher {
         enrichMetadata(root, details)
         for (component in BomFilter.components(root)) {
             // with the version, because the BOM can hold a module in two versions, each with its own file and license
-            val coordinates = coordinates(component).toString()
+            val identity = BomFilter.identityOf(component)
             // an identified component ships no file with this artifact, whatever the build resolved for its coordinates
             if (!isIdentified(component, details)) {
-                details.componentFileNames[coordinates]?.let { describeFile(component, it) }
+                // by the key, as a Gradle module with an empty group, which CycloneDX writes without one, has a file
+                details.componentFileNames[identity.key.toString()]?.let { describeFile(component, it) }
             } else {
                 component.arrayOrNew("properties")?.putProperty(PROVIDED_BY_HOST, "true")
             }
             addCreator(component, details)
             addSourceDistribution(component)
-            acknowledgeLicenses(component, details.concludedLicenses[coordinates])
+            copyDistributionHashes(component)
+            // none for a component the license tasks do not read, one that is no npm package and has no group
+            acknowledgeLicenses(component, identity.coordinates?.let { details.concludedLicenses[it.toString()] })
         }
         compositions?.let { writeCompositions(root, it) }
         return root
@@ -187,12 +189,6 @@ internal object SbomEnricher {
         }
     }
 
-    private fun coordinates(component: ObjectNode) = Coordinates(
-        group = component.get("group")?.asText().orEmpty(),
-        name = component.get("name")?.asText().orEmpty(),
-        version = component.get("version")?.asText().orEmpty(),
-    )
-
     /**
      * Writes [fileName] and, for a jar or a zip, its executable, archive and structured flags to the `properties` of
      * [component]. Does nothing when `properties` is not an array.
@@ -220,7 +216,10 @@ internal object SbomEnricher {
         if (existing != null) existing.put("value", value) else addObject().put("name", name).put("value", value)
     }
 
-    // a project of this build is ours; another, whose POM has no contact, gets its organization URL (`website`) or vcs
+    /**
+     * Writes the creator of [component]: ours for a project of this build; for another, whose POM has no contact, the
+     * URL of its `website` reference, or else of its `vcs` one, which for an npm package is read by [webAddressOf].
+     */
     private fun addCreator(component: ObjectNode, details: SbomDetails) {
         if (component.has("manufacturer")) return
         if (isProjectOfThisBuild(component)) {
@@ -228,9 +227,20 @@ internal object SbomEnricher {
             return
         }
         val references = component.get("externalReferences") as? ArrayNode ?: return
-        val url = referenceUrl(references, "website") ?: referenceUrl(references, "vcs") ?: return
-        component.putObject("manufacturer").putArray("url").add(url)
+        val vcsCreator = {
+            referenceUrl(references, "vcs")?.let { if (BomFilter.isNpm(component)) webAddressOf(it) else it }
+        }
+        val creator = referenceUrl(references, "website") ?: vcsCreator() ?: return
+        component.putObject("manufacturer").putArray("url").add(creator)
     }
+
+    /**
+     * The web address in the `vcs` reference [url] when it is a git locator, `git+https://` or `git+http://`, as the
+     * repository field of an npm package often has it, so that the creator opens in a browser; else [url] as it is.
+     */
+    @Suppress("HttpUrlsUsage")
+    private fun webAddressOf(url: String): String =
+        url.removePrefix(GIT_PREFIX).takeIf { url.startsWith(GIT_PREFIX) && isWebUrl(it) } ?: url
 
     // a project of this build or of an included one, so a composite of our repositories gets our creator
     private fun isProjectOfThisBuild(component: ObjectNode) =
@@ -242,6 +252,27 @@ internal object SbomEnricher {
         // by type alone, so a reference without a usable url does not make every run add another one
         if (references.any { it.get("type")?.asText() == "source-distribution" }) return
         references.addObject().put("type", "source-distribution").put("url", vcs)
+    }
+
+    /**
+     * Copies the hashes on the `distribution` reference of an npm package, the SHA-512 of its tarball as `pnpm sbom`
+     * writes it, into the package's `hashes`, where a Maven component carries the hash of its file; the reference keeps
+     * them, as BSI TR-03183-2's example places them. An algorithm the package has a hash for already stays as it is,
+     * so enriching twice gives the same document.
+     */
+    private fun copyDistributionHashes(component: ObjectNode) {
+        if (!BomFilter.isNpm(component)) return
+        val references = component.get("externalReferences") as? ArrayNode ?: return
+        val copies = references
+            .filter { it.get("type")?.asText() == "distribution" }
+            .flatMap { (it.get("hashes") as? ArrayNode)?.toList().orEmpty() }
+            .filter { it.get("alg")?.isTextual == true && it.get("content")?.isTextual == true }
+        if (copies.isEmpty()) return
+        val hashes = component.arrayOrNew("hashes") ?: return
+        val present = hashes.mapNotNullTo(hashSetOf()) { it.get("alg")?.asText() }
+        for (hash in copies) {
+            if (present.add(hash.get("alg").asText())) hashes.add(hash.deepCopy())
+        }
     }
 
     private fun referenceUrl(references: ArrayNode, type: String): String? =
@@ -507,4 +538,7 @@ internal object SbomEnricher {
     private const val EXECUTABLE = "bsi:component:executable"
     private const val ARCHIVE = "bsi:component:archive"
     private const val STRUCTURED = "bsi:component:structured"
+
+    // what npm puts in front of an http(s) URL to mark a repository field as a git repository
+    private const val GIT_PREFIX = "git+"
 }

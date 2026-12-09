@@ -88,6 +88,7 @@ internal object SbomWiring {
         val namesReadByBomTask = configurationNamesReadBy(bomConfigurationNames, project.configurations)
         val projectComponentFileNames = resolvedComponentFileNames(project, namesReadByBomTask)
         val projectIncompleteReasons = incompleteGraphReasons(project, namesReadByBomTask)
+        val noName = project.provider<String> { null }
 
         // every merge task a build registers gets the same defaults as generateSbom, whatever the plugin order
         project.tasks.withType(MergeSbomsTask::class.java).configureEach {
@@ -112,13 +113,23 @@ internal object SbomWiring {
             vcsUrl.convention(projectVcsUrl)
             creatorName.convention(extension.sbomCreatorName)
             creator.convention(extension.sbomCreator)
-            artifactFileName.convention(extension.sbomArtifactFileName)
-            componentFileNames.set(projectComponentFileNames)
-            incompleteReasons.set(projectIncompleteReasons)
-            declaredIncompleteReasons.set(extension.sbomIncompleteReasons)
+            // a task that names a frontend shipped as a folder (componentName) describes no jar, so it gets none of
+            // the jar's file name, the files of its dependencies (resolving its classpath) and the gaps of the jar
+            val describesJar = componentName.map { false }.orElse(true)
+            artifactFileName.convention(describesJar.flatMap { if (it) extension.sbomArtifactFileName else noName })
+            componentFileNames.set(componentName.map { emptyMap<String, String>() }.orElse(projectComponentFileNames))
+            incompleteReasons.set(componentName.map { emptyList<String>() }.orElse(projectIncompleteReasons))
+            declaredIncompleteReasons.set(
+                componentName.map { emptyList<String>() }.orElse(extension.sbomIncompleteReasons)
+            )
             val taskName = name
+            val taskPath = path
+            // named after componentName when the task names the deliverable, else after hivemqLicense.sbomName
             outputFile.convention(
-                project.layout.buildDirectory.file(extension.sbomName.map { sbomOutputPath(taskName, it) })
+                project.layout.buildDirectory.file(
+                    componentName.map { sbomOutputPath(taskName, it, "The componentName of task '$taskPath'") }
+                        .orElse(extension.sbomName.map { sbomOutputPath(taskName, it, "hivemqLicense.sbomName") })
+                )
             )
         }
 
@@ -262,9 +273,13 @@ internal object SbomWiring {
         return name
     }
 
-    // another SBOM task writes into a directory of its own name, so it cannot overwrite the file of generateSbom
-    private fun sbomOutputPath(taskName: String, sbomName: String): String {
-        val fileName = "${checkFileName(sbomName, "hivemqLicense.sbomName")}.cdx.json"
+    /**
+     * The path below the build directory of the SBOM named [fileStem] that the task [taskName] writes: in a directory
+     * of the task's name unless it is `generateSbom`, so no other SBOM task overwrites that file. Fails on a name that
+     * is not a file name, naming it [what].
+     */
+    private fun sbomOutputPath(taskName: String, fileStem: String, what: String): String {
+        val fileName = "${checkFileName(fileStem, what)}.cdx.json"
         return if (taskName == SBOM_TASK_NAME) "sbom/$fileName" else "sbom/$taskName/$fileName"
     }
 

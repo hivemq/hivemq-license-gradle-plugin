@@ -17,6 +17,7 @@ package com.hivemq.tools.license.gradle.sbom
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ArrayNode
+import com.hivemq.tools.license.gradle.NpmPackages
 import java.net.URLDecoder
 
 /**
@@ -183,10 +184,12 @@ internal object ProductCompleteness {
     /**
      * The package of the component [ref], from its purl in [purls], else from [ref] itself: the type in lower case, the
      * namespace and the name percent-decoded, as in `pkg:maven/com.hivemq/hivemq-extension-sdk`, without version,
-     * qualifiers and subpath. Null without a purl.
+     * qualifiers and subpath; an npm package by the package name [NpmPackages] reads, as in `pkg:npm/@scope/name`.
+     * Null without a purl.
      */
     private fun packageOf(ref: String, purls: Map<String, String>): String? {
         val purl = purls[ref] ?: ref
+        NpmPackages.nameOf(purl)?.let { return "${PURL_PREFIX}npm/$it" }
         if (!purl.startsWith(PURL_PREFIX)) return null
         // the subpath follows the first #, the qualifiers the first ?, neither of which a version or name may hold
         val path = purl.removePrefix(PURL_PREFIX).substringBefore('#').substringBefore('?').trimStart('/')
