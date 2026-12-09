@@ -636,8 +636,11 @@ object LicenseResolver {
     private const val UNLISTED_REASON = "as it is an own module that is neither listed nor internal: list it in " +
         "allowedArtifacts if it is public, otherwise remove the decision"
 
-    // a LicenseRef- for terms of our own, with the prefix in the letter case SPDX writes it and an SPDX idstring
-    private val DECIDED_REFERENCE = Regex("""${Regex.escape(DecidedLicense.REFERENCE_PREFIX)}[A-Za-z0-9.-]+""")
+    /**
+     * A `LicenseRef-` for terms of our own, with the prefix in the letter case SPDX writes it and an SPDX idstring: the
+     * form a license decision and the license of the build's own component in an SBOM take.
+     */
+    internal val DECIDED_REFERENCE = Regex("""${Regex.escape(DecidedLicense.REFERENCE_PREFIX)}[A-Za-z0-9.-]+""")
 
     // an SPDX license id as a decision may name it: an idstring, without the "+" of later versions
     private val DECIDED_ID = Regex("""[A-Za-z0-9.-]+""")
@@ -705,7 +708,7 @@ object LicenseResolver {
                     decidedId(license) == null -> add(
                         "License decision for '$moduleId' names '$license', which is not one license: $DECISION_FORM"
                     )
-                    isException(license) -> add(
+                    isSpdxException(license) -> add(
                         "License decision for '$moduleId' names '$license', which is an SPDX license exception, not " +
                             "a license: a decision names a license, or terms of our own as a LicenseRef-"
                     )
@@ -752,8 +755,11 @@ object LicenseResolver {
         return canonical.takeIf { it.exception == null }
     }
 
-    /** Whether the SPDX id [license], which a decision names, is a license exception, see [SPDX_EXCEPTIONS]. */
-    private fun isException(license: String): Boolean =
+    /**
+     * Whether [license] is one SPDX id, see [decidedId], that names a license exception (see [SPDX_EXCEPTIONS]).
+     * Neither a license decision nor the license of the build's own component in an SBOM may name one.
+     */
+    internal fun isSpdxException(license: String): Boolean =
         decidedId(license)?.let { it.id.lowercase() in SPDX_EXCEPTIONS } == true
 
     /**
@@ -761,6 +767,14 @@ object LicenseResolver {
      * list; null when it is not one license id, see [decidedId], or not on that list.
      */
     private fun listedId(license: String): String? = decidedId(license)?.let { SPDX_LICENSE_LIST[it.id.lowercase()] }
+
+    /**
+     * [license] as one SPDX license id, the rule for the license of the build's own component in an SBOM: in canonical
+     * form, a deprecated id replaced by its current one such as `GPL-2.0` by `GPL-2.0-only`, in the letter case of the
+     * SPDX license list. Null for an exception ([isSpdxException]), for an id that stands for a license with an
+     * exception such as `GPL-2.0-with-classpath-exception` (see [decidedId]), and for anything not on that list.
+     */
+    internal fun licenseIdOf(license: String): String? = if (isSpdxException(license)) null else listedId(license)
 
     /**
      * Whether the SPDX license [id] alone satisfies [node], so that it is one of the ways the expression allows use, as

@@ -47,4 +47,6 @@ internal data class SbomDetails(
      * dependencies are the host's to describe, so they get no file description and the graph is not complete for them.
      */
     val identifiedComponents: Set<String> = emptySet(),
+    /** The license of the top-level component, the build's own; null to leave the licenses the BOM gives it. */
+    val license: OwnLicense? = null,
 )

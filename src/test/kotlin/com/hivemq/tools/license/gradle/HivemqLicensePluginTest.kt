@@ -15,6 +15,7 @@
  */
 package com.hivemq.tools.license.gradle
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.hivemq.tools.license.gradle.FixtureRepository.PomLicense
 import org.assertj.core.api.Assertions.assertThat
 import org.gradle.testkit.runner.GradleRunner
@@ -331,6 +332,126 @@ class HivemqLicensePluginTest {
         assertThat(result.output.lines().single { it.startsWith("task=") })
             .contains("org.example:task-lib:LicenseDecision(license=LicenseRef-task, reason=reviewed for this task")
         assertThat(result.output).contains("built=LicenseDecision(license=LicenseRef-x, reason=why, url=null)")
+    }
+
+    @Test
+    fun `sbomLicense properties reach every GenerateSbomTask and no MergeSbomsTask`() {
+        setup(
+            """
+            hivemqLicense {
+                sbomLicenseName.set("LicenseRef-HiveMQ-Subscription-Agreement")
+                sbomLicenseUrl.set("https://www.hivemq.com/legal/subscription-agreement")
+                sbomLicenseText.set("HiveMQ Subscription Agreement")
+            }
+            val generateType = com.hivemq.tools.license.gradle.sbom.GenerateSbomTask::class.java
+            val mergeType = com.hivemq.tools.license.gradle.sbom.MergeSbomsTask::class.java
+            tasks.register("generateOtherSbom", generateType)
+            tasks.register("mergeProduct", mergeType)
+            tasks.register("printLicenses") {
+                doLast {
+                    val ext = hivemqLicense
+                    val values = listOf(ext.sbomLicenseName, ext.sbomLicenseUrl, ext.sbomLicenseText)
+                    println("extension=" + values.map { it.get() })
+                    for (name in listOf("generateSbom", "generateOtherSbom")) {
+                        val task = tasks.named(name, generateType).get()
+                        val inputs = listOf(task.licenseName, task.licenseUrl, task.licenseText)
+                        println(name + "=" + inputs.map { it.get() })
+                    }
+                    val merge = tasks.named("mergeProduct", mergeType).get()
+                    val inputs = listOf(merge.productLicenseName, merge.productLicenseUrl, merge.productLicenseText)
+                    println("mergeProduct=" + inputs.map { it.orNull })
+                }
+            }
+            """.trimIndent()
+        )
+
+        val result = gradleRunner("printLicenses").build()
+
+        val expected = "[LicenseRef-HiveMQ-Subscription-Agreement, " +
+            "https://www.hivemq.com/legal/subscription-agreement, HiveMQ Subscription Agreement]"
+        assertThat(result.output)
+            .contains("extension=$expected")
+            .contains("generateSbom=$expected")
+            .contains("generateOtherSbom=$expected")
+            // a product may be under other terms than the project that assembles it
+            .contains("mergeProduct=[null, null, null]")
+    }
+
+    @Test
+    fun `generateSbom fails on the URL or the text of sbomLicense without sbomLicenseName`() {
+        val cases = mapOf(
+            """sbomLicenseUrl.set("https://www.hivemq.com/legal/subscription-agreement")""" to
+                "Task ':generateSbom' got only one of licenseName (hivemqLicense.sbomLicenseName) and licenseUrl " +
+                "(hivemqLicense.sbomLicenseUrl)",
+            """sbomLicenseText.set("HiveMQ Subscription Agreement")""" to
+                "Task ':generateSbom' got licenseText (hivemqLicense.sbomLicenseText) without licenseName " +
+                "(hivemqLicense.sbomLicenseName)",
+        )
+        for ((setting, message) in cases) {
+            setup(
+                """
+                hivemqLicense {
+                    thirdPartyLicenseDirectory.set(layout.buildDirectory.dir("tmp/third-party-licenses"))
+                    $setting
+                }
+                """.trimIndent()
+            )
+
+            val result = gradleRunner("generateSbom").buildAndFail()
+
+            // no name on the task and none on the project count as the same, so the project's URL or text arrives
+            assertThat(result.output).describedAs(setting).contains(message)
+        }
+    }
+
+    @Test
+    fun `a GenerateSbomTask under other terms gets neither the URL nor the text of sbomLicense`() {
+        setup(
+            """
+            hivemqLicense {
+                thirdPartyLicenseDirectory.set(layout.buildDirectory.dir("tmp/third-party-licenses"))
+                sbomLicenseName.set("LicenseRef-HiveMQ-Subscription-Agreement")
+                sbomLicenseUrl.set("https://www.hivemq.com/legal/subscription-agreement")
+                sbomLicenseText.set("HiveMQ Subscription Agreement")
+            }
+            val generateType = com.hivemq.tools.license.gradle.sbom.GenerateSbomTask::class.java
+            tasks.register("apacheSbom", generateType) {
+                licenseName.set("Apache-2.0")
+                licenseUrl.set("https://www.apache.org/licenses/LICENSE-2.0")
+            }
+            tasks.register("nameOnlySbom", generateType) { licenseName.set("Apache-2.0") }
+            """.trimIndent()
+        )
+
+        // compiles the build script first: compiling it during a configuration-cache run records system properties the
+        // embedded Kotlin compiler reads, which change between TestKit runs and would discard the entry
+        gradleRunner("help").build()
+        // with the configuration cache, which stores the providers that compare the task's license with the project's;
+        // the second run reuses the entry and writes both SBOMs again from what it restored
+        val args = arrayOf("generateSbom", "apacheSbom", "--configuration-cache")
+        assertThat(gradleRunner(*args).build().output).contains("Configuration cache entry stored")
+        projectDir.resolve("build/sbom").deleteRecursively()
+
+        val result = gradleRunner(*args).build()
+
+        assertThat(result.output).contains("Configuration cache entry reused")
+        fun licenses(path: String) = ObjectMapper().readTree(projectDir.resolve("build/sbom/$path"))
+            .get("metadata").get("component").get("licenses").map { it["license"] }
+        // the project's own license, whose URL and text follow its name
+        val own = licenses("test-project.cdx.json")
+        assertThat(own.map { it["name"].asText() }).containsOnly("LicenseRef-HiveMQ-Subscription-Agreement")
+        assertThat(own.map { it["url"].asText() }).containsOnly("https://www.hivemq.com/legal/subscription-agreement")
+        assertThat(own.map { it["text"]["content"].asText() }).containsOnly("HiveMQ Subscription Agreement")
+        // a task under other terms
+        val other = licenses("apacheSbom/test-project.cdx.json")
+        assertThat(other.map { it["id"].asText() }).containsExactly("Apache-2.0", "Apache-2.0")
+        assertThat(other.map { it["url"].asText() }).containsOnly("https://www.apache.org/licenses/LICENSE-2.0")
+        assertThat(other).noneMatch { it.has("text") }
+        // nor does a task that names other terms alone get the project's URL
+        assertThat(gradleRunner("nameOnlySbom").buildAndFail().output).contains(
+            "Task ':nameOnlySbom' got only one of licenseName (hivemqLicense.sbomLicenseName) and licenseUrl " +
+                "(hivemqLicense.sbomLicenseUrl)"
+        )
     }
 
     @Test

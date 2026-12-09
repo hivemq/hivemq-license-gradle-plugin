@@ -58,6 +58,16 @@ class SbomMergerTest {
     // the product of a deliverable that ships the broker, which hosts the extensions
     private val hosted = product.copy(hostParts = setOf("broker"))
 
+    // the remedy of the warning about parts that conclude one license with different URLs, unless one part owns it
+    private val sameUrl =
+        "give it the same URL in the builds of both parts: the url of the license decision behind it, or none"
+
+    private val subscriptionAgreement = OwnLicense(
+        "LicenseRef-HiveMQ-Subscription-Agreement",
+        "https://www.hivemq.com/legal/subscription-agreement",
+        "HiveMQ Subscription Agreement, unless you have a signed agreement with HiveMQ",
+    )
+
     /**
      * The SBOM of one part in the shape `generateSbom` writes, reduced to what the merger reads. Its top-level
      * component is [name] in [group], a `library` on purpose, so that the conversion to `application` shows; [source]
@@ -223,6 +233,43 @@ class SbomMergerTest {
           "components": $nested
         }
     """.trimIndent()
+
+    // the URL a part states for its own Apache-2.0 license
+    private val apacheUrl = "https://www.apache.org/licenses/LICENSE-2.0"
+
+    /**
+     * The part [name] whose top-level component states Apache-2.0 with [apacheUrl] as its own license, declared and
+     * concluded, as `generateSbom` writes it from `sbomLicenseName`, and those license objects.
+     */
+    private fun partWithOwnLicense(name: String): Pair<SbomPart, JsonNode> {
+        val licenses = mapper.readTree(
+            """
+            [
+              { "license": { "id": "Apache-2.0", "url": "$apacheUrl", "acknowledgement": "declared" } },
+              { "license": { "id": "Apache-2.0", "url": "$apacheUrl", "acknowledgement": "concluded" } }
+            ]
+            """
+        )
+        val root = BomJson.read(part(name).bytes)
+        (root["metadata"]["component"] as ObjectNode).set<JsonNode>("licenses", licenses)
+        return SbomPart("$name.cdx.json", mapper.writeValueAsBytes(root)) to licenses
+    }
+
+    /**
+     * The part [name] that lists the top-level component of the part [listed] as a library concluding Apache-2.0 with
+     * [url], or with no URL, as an elected or built-in license is written.
+     */
+    private fun partListing(name: String, listed: String, url: String?): SbomPart {
+        val urlField = url?.let { """ "url": "$it",""" }.orEmpty()
+        val library = """
+            {
+              "type": "library", "bom-ref": "${primaryRef(listed)}", "group": "org.example", "name": "$listed",
+              "version": "1.0",
+              "licenses": [ { "license": { "id": "Apache-2.0",$urlField "acknowledgement": "concluded" } } ]
+            }
+        """.trimIndent()
+        return part(name, components = library, dependsOn = listOf(primaryRef(listed)))
+    }
 
     private fun merge(vararg parts: SbomPart, with: ProductDetails = product): MergedSbom =
         SbomMerger.merge(parts.toList(), with)
@@ -834,6 +881,17 @@ class SbomMergerTest {
     }
 
     @Test
+    fun `keeps the URL of a part's own license without a warning when another part lists its component without one`() {
+        val (alpha, ownLicenses) = partWithOwnLicense("alpha")
+
+        val merged = merge(alpha, partListing("beta", "alpha", url = null))
+
+        // an elected or built-in license carries no URL, and only the owning part knows the one of its own terms
+        assertThat(merged.root.component("alpha")["licenses"]).isEqualTo(ownLicenses)
+        assertThat(merged.warnings).isEmpty()
+    }
+
+    @Test
     fun `lists a library two parts share once`() {
         val merged = merge(part("alpha"), part("beta")).root
 
@@ -952,8 +1010,22 @@ class SbomMergerTest {
         assertThat(merged.root.component("lib")["licenses"]).isEqualTo(mapper.readTree(alpha)["licenses"])
         assertThat(merged.warnings).containsExactly(
             "concludes 'LicenseRef-example' for '${ref("lib")}' with no URL from 'alpha.cdx.json', while " +
-                "'beta.cdx.json' gives the URL https://b.example; give it the same URL in the builds of both parts: " +
-                "the url of the license decision behind it, or none"
+                "'beta.cdx.json' gives the URL https://b.example; $sameUrl"
+        )
+    }
+
+    @Test
+    fun `warns about a library whose parts conclude the same license with a URL in the first and none in the second`() {
+        val alpha = libraryWithLicenses(decidedEntry("LicenseRef-example", "https://a.example"))
+        val beta = libraryWithLicenses(decidedEntry("LicenseRef-example", null))
+
+        val merged = merge(part("alpha", components = alpha), part("beta", components = beta))
+
+        // a library has no owning part whose URL the other could not know, so a URL in one part only still warns
+        assertThat(merged.root.component("lib")["licenses"]).isEqualTo(mapper.readTree(alpha)["licenses"])
+        assertThat(merged.warnings).containsExactly(
+            "concludes 'LicenseRef-example' for '${ref("lib")}' with the URL https://a.example from " +
+                "'alpha.cdx.json', while 'beta.cdx.json' gives no URL; $sameUrl"
         )
     }
 
@@ -968,8 +1040,24 @@ class SbomMergerTest {
         assertThat(merged.root.component("lib")["licenses"]).isEqualTo(mapper.readTree(alpha)["licenses"])
         assertThat(merged.warnings).containsExactly(
             "concludes 'LicenseRef-example' for '${ref("lib")}' with the URL https://a.example from " +
-                "'alpha.cdx.json', while 'beta.cdx.json' gives the URL https://b.example; give it the same URL in " +
-                "the builds of both parts: the url of the license decision behind it, or none"
+                "'alpha.cdx.json', while 'beta.cdx.json' gives the URL https://b.example; $sameUrl"
+        )
+    }
+
+    @Test
+    fun `warns about a part's top-level component that another part lists with the same license and another URL`() {
+        val listedUrl = "$apacheUrl.txt"
+        // the owner sorts after the part that lists its component
+        val (beta, ownLicenses) = partWithOwnLicense("beta")
+
+        val merged = merge(partListing("alpha", "beta", listedUrl), beta)
+
+        // the part's own statement stands whatever the order of the names, so the other part has to follow it
+        assertThat(merged.root.component("beta")["licenses"]).isEqualTo(ownLicenses)
+        assertThat(merged.warnings).containsExactly(
+            "concludes 'Apache-2.0' for '${primaryRef("beta")}' with the URL $apacheUrl from 'beta.cdx.json', while " +
+                "'alpha.cdx.json' gives the URL $listedUrl; give 'alpha.cdx.json' the URL 'beta.cdx.json' states " +
+                "for its own component"
         )
     }
 
@@ -989,8 +1077,7 @@ class SbomMergerTest {
         assertThat(merged.root.component("lib")["licenses"]).isEqualTo(mapper.readTree(beta)["licenses"])
         assertThat(merged.warnings).containsExactly(
             "concludes 'LicenseRef-b' for '${ref("lib")}' with the URL https://b.example from 'beta.cdx.json', while " +
-                "'gamma.cdx.json' gives the URL https://c.example; give it the same URL in the builds of both parts: " +
-                "the url of the license decision behind it, or none"
+                "'gamma.cdx.json' gives the URL https://c.example; $sameUrl"
         )
     }
 
@@ -1761,6 +1848,29 @@ class SbomMergerTest {
     }
 
     @Test
+    fun `keeps the licenses of the top-level component of every part next to the license of the product`() {
+        // an open-source extension in a product under other terms states its own license through generateSbom
+        val apache = mapper.readTree("[ ${licenseEntry("Apache-2.0", "declared")}, ${licenseEntry("Apache-2.0")} ]")
+        val extension = BomJson.read(part("alpha").bytes)
+        (extension["metadata"]["component"] as ObjectNode).set<JsonNode>("licenses", apache)
+        val alpha = SbomPart("alpha.cdx.json", mapper.writeValueAsBytes(extension))
+
+        val merged = merge(alpha, part("beta"), with = product.copy(license = subscriptionAgreement)).root
+
+        assertThat(merged.component("alpha")["licenses"]).isEqualTo(apache)
+        assertThat(merged.component("beta").has("licenses")).isFalse()
+        assertThat(merged["metadata"]["component"]["licenses"].map { it["license"]["name"].asText() })
+            .containsOnly("LicenseRef-HiveMQ-Subscription-Agreement")
+    }
+
+    @Test
+    fun `writes no license on the product when the build names none`() {
+        val primary = merge(part("alpha")).root["metadata"]["component"]
+
+        assertThat(primary.has("licenses")).isFalse()
+    }
+
+    @Test
     fun `writes the creator as the manufacturer of the SBOM and of the product`() {
         val metadata = merge(part("alpha")).root["metadata"]
 
@@ -1784,6 +1894,56 @@ class SbomMergerTest {
 
         assertThat(small["specVersion"].asText()).isEqualTo("1.10")
         assertThat(large["specVersion"].asText()).isEqualTo("1.99999999999")
+    }
+
+    @Test
+    fun `writes the license of the product by id when it is an SPDX id, in the letter case of the SPDX list`() {
+        val terms = OwnLicense("apache-2.0", "https://www.apache.org/licenses/LICENSE-2.0")
+        val apache = product.copy(license = terms)
+
+        val primary = merge(part("alpha"), with = apache).root["metadata"]["component"]
+
+        // an open-source product, such as one under Apache-2.0, has an SPDX id, which goes by id, the field CycloneDX
+        // checks against the SPDX list
+        val written = primary["licenses"].map { it["license"] }
+        assertThat(written.map { it["id"].asText() to it["acknowledgement"].asText() })
+            .containsExactly("Apache-2.0" to "declared", "Apache-2.0" to "concluded")
+        assertThat(written).noneMatch { it.has("name") || it.has("text") }
+    }
+
+    @Test
+    fun `writes the license of the product by name when it is a LicenseRef-, with its URL and text in both objects`() {
+        val licensed = product.copy(license = subscriptionAgreement)
+
+        val primary = merge(part("alpha"), with = licensed).root["metadata"]["component"]
+
+        // by name, since CycloneDX takes no LicenseRef- as id; the creator's license and the one the product is used
+        // under are the same for a product its supplier both creates and licenses
+        val expected = mapper.readTree(
+            """
+            [
+              { "license": {
+                "name": "LicenseRef-HiveMQ-Subscription-Agreement",
+                "text": {
+                  "contentType": "text/plain",
+                  "content": "HiveMQ Subscription Agreement, unless you have a signed agreement with HiveMQ"
+                },
+                "url": "https://www.hivemq.com/legal/subscription-agreement",
+                "acknowledgement": "declared"
+              } },
+              { "license": {
+                "name": "LicenseRef-HiveMQ-Subscription-Agreement",
+                "text": {
+                  "contentType": "text/plain",
+                  "content": "HiveMQ Subscription Agreement, unless you have a signed agreement with HiveMQ"
+                },
+                "url": "https://www.hivemq.com/legal/subscription-agreement",
+                "acknowledgement": "concluded"
+              } }
+            ]
+            """
+        )
+        assertThat(primary["licenses"]).isEqualTo(expected)
     }
 
     @Test
@@ -2949,6 +3109,7 @@ class SbomMergerTest {
             "two parts" to merge(part("alpha"), part("beta")),
             "url creator" to merge(part("alpha"), with = product.copy(creator = "https://www.hivemq.com/")),
             "no file" to merge(part("alpha"), with = product.copy(artifactFileName = null)),
+            "product license" to merge(part("alpha"), with = product.copy(license = subscriptionAgreement)),
             "incomplete" to merge(part("alpha", aggregate = "incomplete")),
             "identified gap" to merge(extension()),
             "replaced identified component" to merge(extension(), broker(), with = hosted),

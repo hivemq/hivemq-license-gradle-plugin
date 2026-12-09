@@ -105,6 +105,11 @@ internal object SbomWiring {
             )
         }
 
+        // locals, so that the providers below capture no extension the configuration cache would have to store
+        val projectLicenseUrl = extension.sbomLicenseUrl
+        val projectLicenseText = extension.sbomLicenseText
+        val noValue = project.providers.provider<String> { null }
+
         // the scalars as conventions, so a set wins in any order; the collections as values, so a later add or put
         // extends the plugin's value instead of discarding a convention, and a later set replaces it
         project.tasks.withType(GenerateSbomTask::class.java).configureEach {
@@ -112,6 +117,14 @@ internal object SbomWiring {
             vcsUrl.convention(projectVcsUrl)
             creatorName.convention(extension.sbomCreatorName)
             creator.convention(extension.sbomCreator)
+            licenseName.convention(extension.sbomLicenseName)
+            // the URL and the text belong to the project's license, so a task under other terms gets neither; no name
+            // on either side counts as the same, so that a URL or a text without a name still fails the task
+            val taskNames = licenseName.map { listOf(it) }.orElse(emptyList())
+            val projectNames = extension.sbomLicenseName.map { listOf(it) }.orElse(emptyList())
+            val projectLicense = taskNames.zip(projectNames) { task, own -> task == own }
+            licenseUrl.convention(projectLicense.flatMap { if (it) projectLicenseUrl else noValue })
+            licenseText.convention(projectLicense.flatMap { if (it) projectLicenseText else noValue })
             artifactFileName.convention(extension.sbomArtifactFileName)
             componentFileNames.set(projectComponentFileNames)
             incompleteReasons.set(projectIncompleteReasons)
