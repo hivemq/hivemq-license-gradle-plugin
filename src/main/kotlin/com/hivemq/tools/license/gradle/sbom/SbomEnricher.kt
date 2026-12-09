@@ -25,10 +25,11 @@ import java.math.BigInteger
 
 /**
  * Adds what BSI TR-03183-2 requires and CycloneDX does not write: the SBOM's creator, each component's file, file kind,
- * creator and source URI, an npm package's tarball hash, the graph's completeness, and our reviewed license next to
- * the declared licenses or, as one expression, in their place (see [ConcludedLicense]). Deterministic; needs CycloneDX
- * [MINIMUM_SPEC_VERSION] or a later 1.x; leaves a value of an unexpected type as it is, except inside a list it
- * rewrites, but fails when the BOM cannot carry a gap the SBOM has to state.
+ * creator and source URI, an npm package's tarball hash, the graph's completeness, our reviewed license next to the
+ * declared licenses or, as one expression, in their place (see [ConcludedLicense]), and the license of the top-level
+ * component (see [OwnLicense]). Deterministic; needs CycloneDX [MINIMUM_SPEC_VERSION] or a later 1.x; leaves a value of
+ * an unexpected type as it is, except inside a list it rewrites, but fails when the BOM cannot carry a gap the SBOM has
+ * to state, or the license the build gives its top-level component.
  */
 internal object SbomEnricher {
 
@@ -81,6 +82,7 @@ internal object SbomEnricher {
     fun enrich(root: ObjectNode, details: SbomDetails): ObjectNode {
         requireSpecVersion(root)
         requireCreator(details.creator)
+        requireTopLevelComponentFor(root, details.license)
         val compositions = planCompositions(root, details)
         enrichMetadata(root, details)
         for (component in BomFilter.components(root)) {
@@ -171,9 +173,25 @@ internal object SbomEnricher {
     private fun enrichMetadata(root: ObjectNode, details: SbomDetails) {
         val metadata = root.objectOrNew("metadata") ?: return
         metadata.set<JsonNode>("manufacturer", manufacturer(details.creatorName, details.creator))
-        val component = metadata.get("component") as? ObjectNode ?: return
+        val component = BomFilter.topLevel(root) ?: return
         component.set<JsonNode>("manufacturer", manufacturer(details.creatorName, details.creator))
         details.artifactFileName?.let { describeFile(component, it) }
+        // BSI TR-03183-2 wants a license on every component, and only the build knows the one of its own
+        details.license?.writeTo(component)
+    }
+
+    /**
+     * Throws [SbomException] when [license] is set and [root] has no `metadata.component` object to carry it, the one
+     * [BomFilter.topLevel] finds: the build asked for a license on its own component, so an SBOM without one must not
+     * pass as written.
+     */
+    private fun requireTopLevelComponentFor(root: ObjectNode, license: OwnLicense?) {
+        if (license == null || BomFilter.topLevel(root) != null) return
+        throw SbomException(
+            "The BOM has no metadata.component object to carry the license '${license.name}', " +
+                "hivemqLicense.sbomLicenseName or the licenseName of the task; give the BOM a top-level component, " +
+                "or set no license"
+        )
     }
 
     /** The manufacturer object: the email as a contact, or the URL as a url, the one rule [requireCreator] applies. */

@@ -418,6 +418,31 @@ class FrontendSbomIntegrationTest {
     // --- Frontend shipped as a folder ---
 
     @Test
+    fun `a frontend SBOM carries the build's own license on the deliverable`() {
+        setupFolder(
+            """
+            componentName.set("hivemq-kafka-extension-frontend")
+            componentVersion.set("4.40.0")
+            """.trimIndent(),
+            extensionSettings = """
+                sbomLicenseName.set("LicenseRef-HiveMQ-Subscription-Agreement")
+                sbomLicenseUrl.set("https://www.hivemq.com/legal/subscription-agreement")
+            """.trimIndent(),
+        )
+
+        runner("generateFrontendSbom").build()
+
+        val path = "build/sbom/generateFrontendSbom/hivemq-kafka-extension-frontend.cdx.json"
+        // the build's own license replaces the whole list, as on a jar's SBOM
+        val licenses = sbom(path).path("metadata").path("component").path("licenses").map { it.path("license") }
+        assertThat(licenses.map { it.path("acknowledgement").asText() }).containsExactly("declared", "concluded")
+        assertThat(licenses.map { it.path("name").asText() }).containsOnly("LicenseRef-HiveMQ-Subscription-Agreement")
+        assertThat(licenses.map { it.path("url").asText() })
+            .containsOnly("https://www.hivemq.com/legal/subscription-agreement")
+        assertThat(schemaErrors(path)).isEmpty()
+    }
+
+    @Test
     fun `a frontend SBOM does not resolve hivemqProvided, also not to store the configuration cache`() {
         FixtureRepository.module(projectDir.resolve("repo"), "provided", "1.0.0")
         setupFolder(

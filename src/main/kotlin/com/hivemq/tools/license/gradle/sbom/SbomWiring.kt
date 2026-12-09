@@ -88,7 +88,7 @@ internal object SbomWiring {
         val namesReadByBomTask = configurationNamesReadBy(bomConfigurationNames, project.configurations)
         val projectComponentFileNames = resolvedComponentFileNames(project, namesReadByBomTask)
         val projectIncompleteReasons = incompleteGraphReasons(project, namesReadByBomTask)
-        val noName = project.provider<String> { null }
+        val noValue = project.provider<String> { null }
 
         // every merge task a build registers gets the same defaults as generateSbom, whatever the plugin order
         project.tasks.withType(MergeSbomsTask::class.java).configureEach {
@@ -106,6 +106,11 @@ internal object SbomWiring {
             )
         }
 
+        // locals, so that the providers below capture no extension the configuration cache would have to store
+        val projectArtifactFileName = extension.sbomArtifactFileName
+        val projectLicenseUrl = extension.sbomLicenseUrl
+        val projectLicenseText = extension.sbomLicenseText
+
         // the scalars as conventions, so a set wins in any order; the collections as values, so a later add or put
         // extends the plugin's value instead of discarding a convention, and a later set replaces it
         project.tasks.withType(GenerateSbomTask::class.java).configureEach {
@@ -116,12 +121,21 @@ internal object SbomWiring {
             // a task that names a frontend shipped as a folder (componentName) describes no jar, so it gets none of
             // the jar's file name, the files of its dependencies (resolving its classpath) and the gaps of the jar
             val describesJar = componentName.map { false }.orElse(true)
-            artifactFileName.convention(describesJar.flatMap { if (it) extension.sbomArtifactFileName else noName })
+            artifactFileName.convention(describesJar.flatMap { if (it) projectArtifactFileName else noValue })
             componentFileNames.set(componentName.map { emptyMap<String, String>() }.orElse(projectComponentFileNames))
             incompleteReasons.set(componentName.map { emptyList<String>() }.orElse(projectIncompleteReasons))
             declaredIncompleteReasons.set(
                 componentName.map { emptyList<String>() }.orElse(extension.sbomIncompleteReasons)
             )
+            // the license is the build's own, so a frontend folder takes it too
+            licenseName.convention(extension.sbomLicenseName)
+            // the URL and the text belong to the project's license, so a task under other terms gets neither; no name
+            // on either side counts as the same, so that a URL or a text without a name still fails the task
+            val taskNames = licenseName.map { listOf(it) }.orElse(emptyList())
+            val projectNames = extension.sbomLicenseName.map { listOf(it) }.orElse(emptyList())
+            val projectLicense = taskNames.zip(projectNames) { task, own -> task == own }
+            licenseUrl.convention(projectLicense.flatMap { if (it) projectLicenseUrl else noValue })
+            licenseText.convention(projectLicense.flatMap { if (it) projectLicenseText else noValue })
             val taskName = name
             val taskPath = path
             // named after componentName when the task names the deliverable, else after hivemqLicense.sbomName
